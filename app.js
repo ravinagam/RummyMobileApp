@@ -96,6 +96,7 @@ const CloudSync = {
   _ready: false,
   _docRef: null,
   _pushing: false,
+  _dirty: false,    // a save happened while pushing — re-push when done
   _pulled: false,   // block push until pull has completed at least once
   _lastPush: 0,     // timestamp of last push, used to debounce own-write snapshots
   _listener: null,  // Firestore onSnapshot unsubscribe handle
@@ -138,13 +139,18 @@ const CloudSync = {
 
   /** Push current localStorage data to Firestore (fire-and-forget). */
   push() {
-    if (!this._ready || this._pushing || !this._pulled) return;
+    if (!this._ready || !this._pulled) return;
+    if (this._pushing) { this._dirty = true; return; }
     this._pushing = true;
+    this._dirty   = false;
     this._lastPush = Date.now();
     Store._load();
     this._docRef.set(Store._cache)
       .catch(err => console.error('[CloudSync] push failed:', err))
-      .finally(() => { this._pushing = false; });
+      .finally(() => {
+        this._pushing = false;
+        if (this._dirty) { this._dirty = false; this.push(); }
+      });
   },
 
   /** Start real-time listener so remote changes auto-update this device. */
@@ -347,6 +353,7 @@ const Store = {
       knockedOut: [],     // player IDs who have reached the target
       knockedOutRound: {}, // playerId → round index when knocked out
       adjustments: {},    // playerId → score offset applied on rejoin
+      rejoinCount: {},    // playerId → number of times rejoined
       quitPlayers: []     // player IDs who voluntarily quit
     };
     this.saveSession(session);
@@ -518,18 +525,54 @@ function getEffectiveMoney(session) {
 }
 
 /**
- * Calculate settlement amounts: flat gameAmount.
- * Players with total score < targetScore receive: +gameAmount (positive)
- * Players with total score >= targetScore pay: -gameAmount (negative)
+ * Calculate settlement amounts based on drops.
+ * OUT players (total >= targetScore) pay -gameAmount each.
+ * Active players share the total pool proportionally by drop count.
+ * drops = floor((targetScore - 1 - playerTotal) / dropScore)
+ * If all active players have 0 drops, pool is split equally among them.
+ * Sum of all amounts is always 0.
  */
 function calcSettlement(session) {
-  const totals  = getPlayerTotals(session);
-  const gameAmt = (session.rules && session.rules.gameAmount) || 0;
-  const target  = (session.rules && session.rules.targetScore) || 201;
-  const money   = {};
-  session.players.forEach(p => {
-    money[p.id] = totals[p.id] < target ? gameAmt : -gameAmt;
+  const totals      = getPlayerTotals(session);
+  const gameAmt     = (session.rules && session.rules.gameAmount) || 0;
+  const target      = (session.rules && session.rules.targetScore) || 201;
+  const dropScore   = (session.rules && session.rules.dropScore) || 20;
+  const rejoinCount = session.rejoinCount || {};
+  const money       = {};
+
+  const outPlayers    = session.players.filter(p => totals[p.id] >= target);
+  const activePlayers = session.players.filter(p => totals[p.id] < target);
+
+  const totalRejoins = session.players.reduce((s, p) => s + (rejoinCount[p.id] || 0), 0);
+  const totalPool    = (outPlayers.length + totalRejoins) * gameAmt;
+
+  // OUT players pay gameAmount for final knockout plus gameAmount per previous rejoin
+  outPlayers.forEach(p => {
+    money[p.id] = -(1 + (rejoinCount[p.id] || 0)) * gameAmt;
   });
+
+  if (activePlayers.length === 0) return money;
+
+  const drops = {};
+  activePlayers.forEach(p => {
+    drops[p.id] = Math.floor((target - 1 - totals[p.id]) / dropScore);
+  });
+  const totalDrops = activePlayers.reduce((s, p) => s + drops[p.id], 0);
+
+  activePlayers.forEach(p => {
+    const poolShare = totalDrops > 0
+      ? Math.round((drops[p.id] / totalDrops) * totalPool)
+      : Math.round(totalPool / activePlayers.length);
+    money[p.id] = poolShare - (rejoinCount[p.id] || 0) * gameAmt;
+  });
+
+  // Fix rounding drift: adjust last active player so sum = 0
+  const currentSum = session.players.reduce((s, p) => s + (money[p.id] || 0), 0);
+  if (currentSum !== 0 && activePlayers.length > 0) {
+    const last = activePlayers[activePlayers.length - 1];
+    money[last.id] -= currentSum;
+  }
+
   return money;
 }
 
@@ -1233,6 +1276,15 @@ function renderPlayers() {
           <button class="btn btn-primary" onclick="addRegisteredPlayer()" style="white-space:nowrap">+ Add</button>
         </div>
         <div id="add-player-error" style="color:var(--danger);font-size:13px;margin-top:6px;display:none"></div>
+      </div>
+      <div style="padding:0 0 8px;display:flex;gap:8px">
+        <button class="btn btn-primary" style="flex:1" onclick="Router.navigate('/setup')">+ New Game</button>
+        ${(() => {
+          const activeSession = Store.getSessions().find(s => s.status === 'active');
+          return activeSession
+            ? `<button class="btn btn-outline" style="flex:1;background:#dcfce7;border-color:#86efac;color:#15803d" onclick="Router.navigate('/game/${activeSession.id}')">▶ Active Game</button>`
+            : `<button class="btn btn-outline" style="flex:1;opacity:0.4;cursor:not-allowed" disabled>▶ Active Game</button>`;
+        })()}
       </div>
     </div>
   `);
@@ -2256,9 +2308,14 @@ function confirmEndGame(sessionId) {
         </div>
         <input type="text" inputmode="numeric" class="input money-input" data-player="${p.id}"
                value="${defaultAmt}" placeholder="0" style="text-align:right"
-               onfocus="this.setSelectionRange(this.value.length,this.value.length)">
+               onfocus="this.setSelectionRange(this.value.length,this.value.length)"
+               oninput="updateSettlementTotal()">
       </div>`;
   }).join('');
+
+  const allDefaults = session.players.map(p => defaults[p.id] || 0);
+  const defaultTotal = allDefaults.reduce((a, b) => a + b, 0);
+  const defaultBalanced = Math.abs(defaultTotal) < 0.01;
 
   showModal(`
     <div class="modal-header">
@@ -2267,7 +2324,14 @@ function confirmEndGame(sessionId) {
     </div>
     <div style="display:flex;gap:8px;padding:8px 16px;border-bottom:1px solid var(--border);background:var(--surface)">
       <button class="btn btn-outline" style="flex:1" onclick="hideModal()">Cancel</button>
-      <button class="btn btn-danger" style="flex:1" onclick="endGame('${sessionId}')">End Game</button>
+      <button id="btn-end-game" class="btn btn-danger" style="flex:1" onclick="endGame('${sessionId}')"
+        ${defaultBalanced ? '' : 'disabled'}>End Game</button>
+    </div>
+    <div style="padding:6px 16px;background:#f8fafc;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
+      <span style="font-size:12px;color:var(--text-muted)">Net total must equal 0</span>
+      <span id="settlement-total" style="font-size:13px;font-weight:700;color:${defaultBalanced ? '#16a34a' : 'var(--danger)'}">
+        Total Difference: ${defaultTotal}
+      </span>
     </div>
     <div class="modal-body">
       <div class="money-list">${playerRows}</div>
@@ -2804,6 +2868,8 @@ function confirmRejoin(sessionId, playerId, currentTotal) {
   const session2 = Store.getSession(sessionId);
   session2.rejoinedRound = session2.rejoinedRound || {};
   session2.rejoinedRound[playerId] = session2.rounds.length;
+  session2.rejoinCount = session2.rejoinCount || {};
+  session2.rejoinCount[playerId] = (session2.rejoinCount[playerId] || 0) + 1;
 
   // Move rejoining player to just before the current dealer in the array
   const dealerIdx = dealerBeforeRejoin
@@ -2825,6 +2891,22 @@ function confirmRejoin(sessionId, playerId, currentTotal) {
   hideModal();
   renderGame([sessionId]);
   showToast(`${player?.name ?? 'Player'} rejoined with score ${newScore}!`, 'success');
+}
+
+function updateSettlementTotal() {
+  let total = 0;
+  document.querySelectorAll('.money-input').forEach(input => {
+    const val = parseFloat(input.value);
+    if (!isNaN(val)) total += val;
+  });
+  const balanced = Math.abs(total) < 0.01;
+  const totalEl  = document.getElementById('settlement-total');
+  const btnEl    = document.getElementById('btn-end-game');
+  if (totalEl) {
+    totalEl.textContent = `Total Difference: ${Math.round(total * 100) / 100}`;
+    totalEl.style.color = balanced ? '#16a34a' : 'var(--danger)';
+  }
+  if (btnEl) btnEl.disabled = !balanced;
 }
 
 function endGame(sessionId) {
@@ -3007,6 +3089,33 @@ function renderHistory(params) {
    INIT
    ============================================================ */
 
+async function downloadQR(url) {
+  try {
+    const resp = await fetch(url);
+    const blob = await resp.blob();
+    const file = new File([blob], 'upi-qr-rummy.png', { type: 'image/png' });
+
+    // Use Web Share API on Android — opens native share sheet to save/send
+    if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'UPI QR Code' });
+      return;
+    }
+
+    // Fallback for desktop browsers
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = 'upi-qr-rummy.png';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(blobUrl);
+    showToast('QR code downloaded!', 'success');
+  } catch (e) {
+    showToast('Long-press the QR image and choose Save to download.', 'warning');
+  }
+}
+
 function openKofi() {
   showModal(`
     <div class="modal-header">
@@ -3025,41 +3134,26 @@ function openKofi() {
 }
 
 function buyMeChai() {
-  const upiId = 'ravi.nagam.kiran-2@okaxis';
+  const upiId  = 'ravi.nagam.kiran-4@okaxis';
+  const upiLink = `upi://pay?pa=${upiId}&pn=Rummy%20Score%20Board&tn=Buy%20me%20a%20chai&cu=INR`;
+  const qrUrl   = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(upiLink)}`;
   showModal(`
     <div class="modal-header">
       <h2>☕ Buy me a Chai</h2>
       <button class="btn-icon" style="color:var(--text-muted)" onclick="hideModal()">✕</button>
     </div>
     <div class="modal-body" style="padding:16px;text-align:center">
-      <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">Open Google Pay, PhonePe, or any UPI app and pay to:</p>
-      <div style="background:var(--bg);border:1.5px solid var(--border);border-radius:10px;padding:12px 16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <span style="font-size:16px;font-weight:700;color:var(--text);word-break:break-all">${upiId}</span>
+      <p style="font-size:13px;color:var(--text-muted);margin-bottom:10px">Scan QR code with any UPI app to pay:</p>
+      <img src="${qrUrl}" alt="UPI QR Code" style="width:180px;height:180px;border-radius:10px;border:1px solid var(--border);margin-bottom:6px">
+      <div style="margin-bottom:10px">
+        <button onclick="downloadQR('${qrUrl}')" style="background:none;border:none;font-size:12px;color:var(--primary);font-weight:600;text-decoration:underline;cursor:pointer">⬇ Save / Share QR Code</button>
+      </div>
+      <p style="font-size:12px;color:var(--text-muted);margin-bottom:8px">or pay using UPI ID:</p>
+      <div style="background:var(--bg);border:1.5px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span style="font-size:14px;font-weight:700;color:var(--text);word-break:break-all">${upiId}</span>
         <button onclick="navigator.clipboard.writeText('${upiId}').then(()=>showToast('UPI ID copied!','success'))" style="background:#6366f1;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-size:13px;font-weight:600;cursor:pointer;flex-shrink:0">Copy</button>
       </div>
-      <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px">Any amount is appreciated 🙏</p>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;text-align:left">
-        <div style="background:#f0fdf4;border:1px solid #86efac;border-radius:10px;padding:10px">
-          <p style="font-size:11px;font-weight:700;color:#15803d;margin-bottom:6px">Google Pay</p>
-          <ol style="font-size:11px;color:#166534;margin:0;padding-left:14px;line-height:1.8">
-            <li>Open <strong>Google Pay</strong></li>
-            <li>New Payment → UPI ID</li>
-            <li>Paste UPI ID</li>
-            <li>Verify, enter amount</li>
-            <li>Tap <strong>Pay</strong></li>
-          </ol>
-        </div>
-        <div style="background:#f0f0ff;border:1px solid #a5b4fc;border-radius:10px;padding:10px">
-          <p style="font-size:11px;font-weight:700;color:#4f46e5;margin-bottom:6px">PhonePe</p>
-          <ol style="font-size:11px;color:#3730a3;margin:0;padding-left:14px;line-height:1.8">
-            <li>Open <strong>PhonePe</strong></li>
-            <li>Send Money → UPI ID</li>
-            <li>Paste UPI ID</li>
-            <li>Verify, enter amount</li>
-            <li>Tap <strong>Pay</strong></li>
-          </ol>
-        </div>
-      </div>
+      <p style="font-size:12px;color:var(--text-muted)">Any amount is appreciated 🙏</p>
     </div>
     <div class="modal-footer">
       <button class="btn btn-outline" onclick="hideModal()">Close</button>
