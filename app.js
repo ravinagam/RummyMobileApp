@@ -1655,8 +1655,10 @@ function buildScoreTable(session, isActive) {
   const displayRounds = session.rounds.slice().reverse();
 
   const headerCells = displayRounds
-    .map(r => `<th><span class="round-label">R${r.number}</span>${isActive
-      ? `<button class="btn-round-edit" title="Edit round" onclick="showEditRoundModal('${session.id}','${r.id}')">✎</button><button class="btn-round-edit" title="Delete round" style="color:#fca5a5" onclick="confirmDeleteRound('${session.id}','${r.id}',${r.number})">🗑</button>`
+    .map(r => `<th>${isActive
+      ? `<button class="btn-round-edit" title="Edit round" onclick="showEditRoundModal('${session.id}','${r.id}')">✎</button>`
+      : ''}<span class="round-label">R${r.number}</span>${isActive
+      ? `<button class="btn-round-edit" title="Delete round" style="color:#fca5a5" onclick="confirmDeleteRound('${session.id}','${r.id}',${r.number})">🗑</button>`
       : ''}</th>`)
     .join('');
 
@@ -2258,8 +2260,8 @@ function readOutScores(sessionId) {
 
   const speak = (voices) => {
     const utt = new SpeechSynthesisUtterance(text);
-    utt.rate  = 0.85;
-    utt.pitch = 0.75; // lower pitch for husky tone
+    utt.rate  = 0.82;
+    utt.pitch = 1.2; // higher pitch for sweet, polite tone
     const femaleVoice = voices.find(v =>
       /samantha|karen|moira|tessa|fiona|veena|victoria|zira|eva|female|woman/i.test(v.name)
     );
