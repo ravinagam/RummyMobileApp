@@ -1770,7 +1770,7 @@ function confirmDeleteRound(sessionId, roundId, roundNumber) {
       <p style="color:var(--text-muted);font-size:15px">This will remove Round ${roundNumber} and recalculate all scores. This cannot be undone.</p>
     </div>
     <div class="modal-footer">
-      <button class="btn btn-outline" onclick="showEditRoundModal('${sessionId}','${roundId}')">Back</button>
+      <button class="btn btn-outline" onclick="hideModal()">Back</button>
       <button class="btn btn-danger" onclick="deleteRound('${sessionId}','${roundId}')">Delete</button>
     </div>
   `);
