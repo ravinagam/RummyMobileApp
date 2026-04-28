@@ -1655,8 +1655,8 @@ function buildScoreTable(session, isActive) {
   const displayRounds = session.rounds.slice().reverse();
 
   const headerCells = displayRounds
-    .map(r => `<th>R${r.number}${isActive
-      ? `<button class="btn-round-edit" title="Edit round" onclick="showEditRoundModal('${session.id}','${r.id}')">✎</button><button class="btn-round-edit" title="Delete round" style="color:#dc2626;margin-left:1px" onclick="confirmDeleteRound('${session.id}','${r.id}',${r.number})">🗑</button>`
+    .map(r => `<th><span class="round-label">R${r.number}</span>${isActive
+      ? `<button class="btn-round-edit" title="Edit round" onclick="showEditRoundModal('${session.id}','${r.id}')">✎</button><button class="btn-round-edit" title="Delete round" style="color:#fca5a5" onclick="confirmDeleteRound('${session.id}','${r.id}',${r.number})">🗑</button>`
       : ''}</th>`)
     .join('');
 
@@ -2254,23 +2254,31 @@ function readOutScores(sessionId) {
     .filter(p => !knockedOut.includes(p.id))
     .map(p => `${p.name} ${totals[p.id] || 0}`);
 
-  const text   = parts.join('. ');
-  const utt    = new SpeechSynthesisUtterance(text);
-  utt.rate     = 0.85;
-  utt.pitch    = 0.75; // lower pitch for husky tone
+  const text = parts.join('. ');
 
-  // Pick a female voice if available
+  const speak = (voices) => {
+    const utt = new SpeechSynthesisUtterance(text);
+    utt.rate  = 0.85;
+    utt.pitch = 0.75; // lower pitch for husky tone
+    const femaleVoice = voices.find(v =>
+      /samantha|karen|moira|tessa|fiona|veena|victoria|zira|eva|female|woman/i.test(v.name)
+    );
+    if (femaleVoice) utt.voice = femaleVoice;
+    utt.onend   = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
+    utt.onerror = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
+    if (btn) btn.textContent = '⏹ Stop';
+    window.speechSynthesis.speak(utt);
+  };
+
+  // iOS loads voices asynchronously — wait for them if not ready yet
   const voices = window.speechSynthesis.getVoices();
-  const femaleVoice = voices.find(v =>
-    /samantha|karen|moira|tessa|victoria|zira|eva|female|woman/i.test(v.name)
-  );
-  if (femaleVoice) utt.voice = femaleVoice;
-
-  utt.onend  = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
-  utt.onerror = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
-
-  if (btn) btn.textContent = '⏹ Stop';
-  window.speechSynthesis.speak(utt);
+  if (voices.length > 0) {
+    speak(voices);
+  } else {
+    window.speechSynthesis.addEventListener('voiceschanged', () => {
+      speak(window.speechSynthesis.getVoices());
+    }, { once: true });
+  }
 }
 
 function showUpdateDealerModal(sessionId) {
