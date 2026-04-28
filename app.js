@@ -1750,11 +1750,41 @@ function showEditRoundModal(sessionId, roundId) {
       <button class="btn-icon" onclick="hideModal()">✕</button>
     </div>
     <div class="modal-body">${inputs}</div>
-    <div class="modal-footer">
-      <button class="btn btn-outline" onclick="hideModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="saveEditedRound('${sessionId}','${roundId}')">Save</button>
+    <div class="modal-footer" style="flex-wrap:wrap;gap:8px">
+      <button class="btn btn-danger btn-outline" style="flex:1" onclick="confirmDeleteRound('${sessionId}','${roundId}',${round.number})">Delete</button>
+      <button class="btn btn-outline" style="flex:1" onclick="hideModal()">Cancel</button>
+      <button class="btn btn-primary" style="flex:1" onclick="saveEditedRound('${sessionId}','${roundId}')">Save</button>
     </div>
   `);
+}
+
+function confirmDeleteRound(sessionId, roundId, roundNumber) {
+  showModal(`
+    <div class="modal-header">
+      <h2>Delete Round ${roundNumber}?</h2>
+      <button class="btn-icon" onclick="hideModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="color:var(--text-muted);font-size:15px">This will remove Round ${roundNumber} and recalculate all scores. This cannot be undone.</p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="showEditRoundModal('${sessionId}','${roundId}')">Back</button>
+      <button class="btn btn-danger" onclick="deleteRound('${sessionId}','${roundId}')">Delete</button>
+    </div>
+  `);
+}
+
+function deleteRound(sessionId, roundId) {
+  const session = Store.getSession(sessionId);
+  if (!session) return;
+  session.rounds = session.rounds.filter(r => r.id !== roundId);
+  // Re-number rounds sequentially after deletion
+  session.rounds.forEach((r, i) => { r.number = i + 1; });
+  Store._recomputeKnockedOut(session);
+  Store.saveSession(session);
+  hideModal();
+  renderGame([sessionId]);
+  showToast('Round deleted', 'info');
 }
 
 function saveEditedRound(sessionId, roundId) {
@@ -2219,12 +2249,10 @@ function readOutScores(sessionId) {
   // Use the same totals calculation as the rank table (includes adjustments)
   const totals     = getPlayerTotals(session);
   const knockedOut = session.knockedOut || [];
-  // Speak in the same order as the rank table (session.players order)
-  const parts = session.players.map(p => {
-    const total = totals[p.id] || 0;
-    const isOut = knockedOut.includes(p.id);
-    return `${p.name} ${total}${isOut ? ', knocked out' : ''}`;
-  });
+  // Speak active players only, in rank order
+  const parts = session.players
+    .filter(p => !knockedOut.includes(p.id))
+    .map(p => `${p.name} ${totals[p.id] || 0}`);
 
   const text = parts.join('. ');
   const utt  = new SpeechSynthesisUtterance(text);
