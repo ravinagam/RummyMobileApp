@@ -831,18 +831,18 @@ tr.row-nodrop td.sticky {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 13px;
   color: var(--text-muted);
-  background: none;
+  background: var(--surface-alt, #f1f5f9);
   vertical-align: middle;
   margin-left: 2px;
-  opacity: .6;
+  opacity: 1;
   transition: opacity .12s, background .12s;
 }
-.btn-round-edit:hover { opacity: 1; background: var(--primary-light); color: var(--primary); }
+.btn-round-edit:hover { background: var(--primary-light); color: var(--primary); }
 
 /* ---- Player money summary (history) ---- */
 .player-summary-card {

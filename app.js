@@ -1656,7 +1656,7 @@ function buildScoreTable(session, isActive) {
 
   const headerCells = displayRounds
     .map(r => `<th>R${r.number}${isActive
-      ? `<button class="btn-round-edit" title="Edit round" onclick="showEditRoundModal('${session.id}','${r.id}')">✎</button>`
+      ? `<button class="btn-round-edit" title="Edit round" onclick="showEditRoundModal('${session.id}','${r.id}')">✎</button><button class="btn-round-edit" title="Delete round" style="color:#dc2626;margin-left:1px" onclick="confirmDeleteRound('${session.id}','${r.id}',${r.number})">🗑</button>`
       : ''}</th>`)
     .join('');
 
@@ -2254,9 +2254,18 @@ function readOutScores(sessionId) {
     .filter(p => !knockedOut.includes(p.id))
     .map(p => `${p.name} ${totals[p.id] || 0}`);
 
-  const text = parts.join('. ');
-  const utt  = new SpeechSynthesisUtterance(text);
-  utt.rate   = 0.9;
+  const text   = parts.join('. ');
+  const utt    = new SpeechSynthesisUtterance(text);
+  utt.rate     = 0.85;
+  utt.pitch    = 0.75; // lower pitch for husky tone
+
+  // Pick a female voice if available
+  const voices = window.speechSynthesis.getVoices();
+  const femaleVoice = voices.find(v =>
+    /samantha|karen|moira|tessa|victoria|zira|eva|female|woman/i.test(v.name)
+  );
+  if (femaleVoice) utt.voice = femaleVoice;
+
   utt.onend  = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
   utt.onerror = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
 
