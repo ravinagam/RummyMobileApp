@@ -1224,7 +1224,42 @@ function renderRules() {
       </div>
       <button class="btn btn-primary btn-block" onclick="saveRulesFromHome()">Save Rules</button>
     </div>
+    <div class="form-section">
+      <h2 class="section-title">Announcer Voice</h2>
+      <div class="form-group">
+        <label class="form-label">Voice</label>
+        <select class="input" id="rule-voice-select" style="width:100%"
+                onchange="localStorage.setItem('announcer_voice_uri', this.value)">
+          <option value="">Auto (default female voice)</option>
+        </select>
+      </div>
+      <button class="btn btn-outline btn-block" onclick="previewVoice()">▶ Preview Voice</button>
+    </div>
   `);
+  populateVoiceSelect();
+}
+
+function populateVoiceSelect() {
+  const sel = document.getElementById('rule-voice-select');
+  if (!sel) return;
+  const femaleRegex = /samantha|karen|moira|tessa|fiona|veena|victoria|zira|eva|susan|kate|serena|allison|ava|female|woman/i;
+  const fill = (voices) => {
+    const saved = localStorage.getItem('announcer_voice_uri') || '';
+    sel.innerHTML = '<option value="">Auto (default female voice)</option>' +
+      voices.map(v =>
+        `<option value="${v.voiceURI}" ${v.voiceURI === saved ? 'selected' : ''}>${femaleRegex.test(v.name) ? '♀ ' : ''}${v.name} (${v.lang})</option>`
+      ).join('');
+  };
+  const voices = window.speechSynthesis.getVoices();
+  if (voices.length > 0) {
+    fill(voices);
+  } else {
+    window.speechSynthesis.addEventListener('voiceschanged', () => fill(window.speechSynthesis.getVoices()), { once: true });
+  }
+}
+
+function previewVoice() {
+  speakText('Attention please. No drop alert. Ravi, 185.');
 }
 
 function saveRulesFromHome() {
@@ -1567,14 +1602,13 @@ function renderGame(params) {
         const isDealer   = currentDealer && p.id === currentDealer.id;
         const isNoDrop   = !isOut && p.total >= noDropThreshold;
         const remaining  = isOut ? '—' : Math.max(0, targetScore - p.total - 1);
-        // Row class: OUT > NoDrop+Dealer(green) > NoDrop(red) > Dealer(green) > normal
+        // Row class: OUT > NoDrop(red, incl. NoDrop+Dealer) > Dealer(green) > normal
         const rowClass   = isOut ? 'rank-out'
-                         : (isNoDrop && isDealer) ? 'rank-dealer'
                          : isNoDrop ? 'rank-danger'
                          : isDealer ? 'rank-dealer'
                          : '';
         const badge = isNoDrop
-          ? `<span class="badge badge-out" style="${isDealer ? 'background:#dcfce7;color:#15803d;border-color:#86efac' : 'background:#fee2e2;color:var(--danger);border-color:#fca5a5'}">ND</span>`
+          ? `<span class="badge badge-out" style="background:#fee2e2;color:var(--danger);border-color:#fca5a5">ND</span>`
           : isOut ? `<span class="badge badge-out">OUT</span>`
           : isNew ? `<span class="badge badge-rejoin" style="background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>`
           : hasRejoined ? `<span class="badge badge-rejoin" style="background:#dcfce7;color:#15803d;border-color:#86efac">R</span>`
@@ -1586,7 +1620,7 @@ function renderGame(params) {
           : '';
         return `
           <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 44px 64px 72px 58px;align-items:center;gap:0;padding:4px 8px">
-            <span class="rank-name" style="display:flex;align-items:center;gap:6px"><span class="rank-pos">${i + 1}</span>${p.name}</span>
+            <span class="rank-name" style="display:flex;align-items:center;gap:6px"><span class="rank-pos">${i + 1}</span>${p.name}${isDealer ? `<span class="badge badge-dealer">Dealer</span>` : ''}</span>
             <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${badge}</span>
             <span class="rank-score" style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${p.total}</span>
             <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px;font-size:18px;color:${isOut ? 'var(--text-muted)' : 'var(--primary)'};font-weight:800;font-variant-numeric:tabular-nums">${remaining}</span>
@@ -2207,17 +2241,29 @@ function submitRound(e, sessionId) {
   const session    = Store.getSession(sessionId);
   const knockedOut = session.knockedOut || [];
 
-  // Advance dealer to the next active player after whoever just dealt
+  // Advance dealer to the next player after whoever just dealt.
+  // If that next player is OUT, the dealer does NOT skip ahead — the
+  // same dealer deals again until the player after them is active.
   const prevDealerIdx = prevDealerId
     ? session.players.findIndex(p => p.id === prevDealerId)
     : session.players.findIndex(p => p.name === session.rules?.firstDealer);
   if (prevDealerIdx !== -1) {
-    for (let i = 1; i <= session.players.length; i++) {
-      const next = session.players[(prevDealerIdx + i) % session.players.length];
-      if (!knockedOut.includes(next.id)) {
-        session.nextDealerId = next.id;
-        break;
+    if (knockedOut.includes(session.players[prevDealerIdx].id)) {
+      // The dealer who just dealt got knocked out this round — the deal
+      // passes backward to the nearest active player before them.
+      const n = session.players.length;
+      for (let i = 1; i <= n; i++) {
+        const prev = session.players[(prevDealerIdx - i + n) % n];
+        if (!knockedOut.includes(prev.id)) {
+          session.nextDealerId = prev.id;
+          break;
+        }
       }
+    } else {
+      const immediateNext = session.players[(prevDealerIdx + 1) % session.players.length];
+      session.nextDealerId = knockedOut.includes(immediateNext.id)
+        ? session.players[prevDealerIdx].id
+        : immediateNext.id;
     }
   } else {
     // First round ever — fall back to simulation to find the next dealer
@@ -2233,6 +2279,62 @@ function submitRound(e, sessionId) {
     const names = newKO.map(id => session.players.find(p => p.id === id)?.name).join(', ');
     showToast(`${names} reached the target and is OUT!`, 'warning');
   }
+  announceNoDropZone(session);
+}
+
+let _activeUtterance = null; // keep a reference so Chrome can't garbage-collect it mid-speech
+
+/** Speaks `text` aloud using the app's sweet female voice, in place of whatever is currently speaking. */
+function speakText(text, onDone) {
+  if (window.speechSynthesis.speaking) window.speechSynthesis.cancel();
+  if (!text) return;
+
+  const speak = (voices) => {
+    const utt = new SpeechSynthesisUtterance(text);
+    utt.rate  = 0.78;
+    utt.pitch = 0.9; // slightly lower, slower pace for a smooth, sultry tone
+    const savedUri   = localStorage.getItem('announcer_voice_uri');
+    const savedVoice = savedUri ? voices.find(v => v.voiceURI === savedUri) : null;
+    const femaleVoice = voices.find(v =>
+      /samantha|karen|moira|tessa|fiona|veena|victoria|zira|eva|female|woman/i.test(v.name)
+    );
+    const chosenVoice = savedVoice || femaleVoice;
+    if (chosenVoice) utt.voice = chosenVoice;
+    const done = () => { _activeUtterance = null; if (onDone) onDone(); };
+    utt.onend   = done;
+    utt.onerror = done;
+    _activeUtterance = utt; // prevent GC until it finishes
+    window.speechSynthesis.speak(utt);
+  };
+
+  // iOS loads voices asynchronously — wait for them if not ready yet
+  const voices = window.speechSynthesis.getVoices();
+  if (voices.length > 0) {
+    speak(voices);
+  } else {
+    window.speechSynthesis.addEventListener('voiceschanged', () => {
+      speak(window.speechSynthesis.getVoices());
+    }, { once: true });
+  }
+}
+
+/** Announces every active player currently in the No Drop zone, right after a round is submitted. */
+function announceNoDropZone(session) {
+  const activeRules     = Store.getRules();
+  const targetScore     = activeRules.targetScore || 201;
+  const dropScore       = activeRules.dropScore   || 20;
+  const noDropThreshold = targetScore - dropScore;
+  const knockedOut      = session.knockedOut || [];
+  const totals          = getPlayerTotals(session);
+
+  const noDropPlayers = session.players.filter(p =>
+    !knockedOut.includes(p.id) && (totals[p.id] ?? 0) >= noDropThreshold
+  );
+  if (noDropPlayers.length === 0) return;
+
+  const parts = noDropPlayers.map(p => `${p.name}, ${totals[p.id] ?? 0}`);
+  const text  = `Attention please. No drop alert. ${parts.join('. ')}.`;
+  speakText(text);
 }
 
 function readOutScores(sessionId) {
@@ -2258,29 +2360,8 @@ function readOutScores(sessionId) {
 
   const text = parts.join('. ');
 
-  const speak = (voices) => {
-    const utt = new SpeechSynthesisUtterance(text);
-    utt.rate  = 0.82;
-    utt.pitch = 1.2; // higher pitch for sweet, polite tone
-    const femaleVoice = voices.find(v =>
-      /samantha|karen|moira|tessa|fiona|veena|victoria|zira|eva|female|woman/i.test(v.name)
-    );
-    if (femaleVoice) utt.voice = femaleVoice;
-    utt.onend   = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
-    utt.onerror = () => { if (btn) btn.textContent = '🔊 Read Scores'; };
-    if (btn) btn.textContent = '⏹ Stop';
-    window.speechSynthesis.speak(utt);
-  };
-
-  // iOS loads voices asynchronously — wait for them if not ready yet
-  const voices = window.speechSynthesis.getVoices();
-  if (voices.length > 0) {
-    speak(voices);
-  } else {
-    window.speechSynthesis.addEventListener('voiceschanged', () => {
-      speak(window.speechSynthesis.getVoices());
-    }, { once: true });
-  }
+  if (btn) btn.textContent = '⏹ Stop';
+  speakText(text, () => { if (btn) btn.textContent = '🔊 Read Scores'; });
 }
 
 function showUpdateDealerModal(sessionId) {
@@ -3209,6 +3290,9 @@ function buyMeChai() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  /* Warm up speechSynthesis voices so the first auto-announcement isn't silently dropped */
+  window.speechSynthesis.getVoices();
+
   /* Back button */
   document.getElementById('btn-back').addEventListener('click', () => {
     const btn = document.getElementById('btn-back');
