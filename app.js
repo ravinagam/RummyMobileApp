@@ -411,9 +411,34 @@ const Store = {
     this.saveSession(session);
   },
 
-  clearHistory() {
+  /** Moves completed sessions from any prior calendar month into the archive. Safe to call anytime. */
+  archiveOldSessions() {
     this._load();
-    this._cache.sessions = this._cache.sessions.filter(s => s.status === 'active');
+    const now    = new Date();
+    const curKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const toArchive = this._cache.sessions.filter(s => {
+      if (s.status !== 'completed' || !s.date) return false;
+      const d   = new Date(s.date);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      return key !== curKey;
+    });
+    if (toArchive.length === 0) return;
+    this._cache.archive = this._cache.archive || [];
+    const existingIds = new Set(this._cache.archive.map(s => s.id));
+    toArchive.forEach(s => { if (!existingIds.has(s.id)) this._cache.archive.push(s); });
+    const archivedIds = new Set(toArchive.map(s => s.id));
+    this._cache.sessions = this._cache.sessions.filter(s => !archivedIds.has(s.id));
+    this._persist();
+  },
+
+  getArchive() {
+    this._load();
+    return this._cache.archive || [];
+  },
+
+  deleteArchive() {
+    this._load();
+    this._cache.archive = [];
     this._persist();
   },
 
@@ -887,7 +912,7 @@ function handleSignIn() {
     .then(() => {
       document.getElementById('btn-history').hidden = false;
       CloudSync.init();
-      CloudSync.pull().finally(() => { CloudSync.listen(); InactivityTimer.start(); updateUserBar(); Router.init(); });
+      CloudSync.pull().finally(() => { CloudSync.listen(); InactivityTimer.start(); updateUserBar(); Store.archiveOldSessions(); Router.init(); });
     })
     .catch(e => {
       errEl.textContent = friendlyAuthError(e.code);
@@ -917,7 +942,7 @@ function handleRegister() {
       hideModal();
       document.getElementById('btn-history').hidden = false;
       CloudSync.init();
-      CloudSync.pull().finally(() => { CloudSync.listen(); InactivityTimer.start(); updateUserBar(); Router.init(); });
+      CloudSync.pull().finally(() => { CloudSync.listen(); InactivityTimer.start(); updateUserBar(); Store.archiveOldSessions(); Router.init(); });
     })
     .catch(e => {
       errEl.textContent = friendlyAuthError(e.code);
@@ -1233,22 +1258,27 @@ function renderRules() {
           <option value="">Auto (default female voice)</option>
         </select>
       </div>
-      <button class="btn btn-outline btn-block" onclick="previewVoice()">▶ Preview Voice</button>
+      <div style="display:flex;gap:8px">
+        <button class="btn btn-outline" style="flex:1" onclick="previewVoice()">▶ Preview Voice</button>
+        <button class="btn btn-outline" style="flex:1" onclick="populateVoiceSelect(true)">🔄 Refresh List</button>
+      </div>
     </div>
   `);
   populateVoiceSelect();
 }
 
-function populateVoiceSelect() {
+function populateVoiceSelect(isManualRefresh) {
   const sel = document.getElementById('rule-voice-select');
   if (!sel) return;
   const femaleRegex = /samantha|karen|moira|tessa|fiona|veena|victoria|zira|eva|susan|kate|serena|allison|ava|female|woman/i;
   const fill = (voices) => {
     const saved = localStorage.getItem('announcer_voice_uri') || '';
+    const sorted = [...voices].sort((a, b) => a.name.localeCompare(b.name));
     sel.innerHTML = '<option value="">Auto (default female voice)</option>' +
-      voices.map(v =>
+      sorted.map(v =>
         `<option value="${v.voiceURI}" ${v.voiceURI === saved ? 'selected' : ''}>${femaleRegex.test(v.name) ? '♀ ' : ''}${v.name} (${v.lang})</option>`
       ).join('');
+    if (isManualRefresh) showToast(`Found ${voices.length} voice${voices.length === 1 ? '' : 's'}`, 'info');
   };
   const voices = window.speechSynthesis.getVoices();
   if (voices.length > 0) {
@@ -3074,29 +3104,164 @@ function deleteSession(sessionId) {
   showToast('Game deleted', 'info');
 }
 
-function confirmClearHistory() {
+/** Builds a Date × Player earnings table (with a Total row) as an HTML string, for the given sessions. */
+function buildEarningsTable(sessions) {
+  // Group sessions by calendar day (local date)
+  const dayGroups = {}; // 'YYYY-MM-DD' -> { label, sessions: [] }
+  sessions.forEach(s => {
+    const d   = new Date(s.date);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    if (!dayGroups[key]) {
+      dayGroups[key] = { label: `${d.getDate()}-${d.toLocaleDateString('en-US', { month: 'short' })}`, sessions: [] };
+    }
+    dayGroups[key].sessions.push(s);
+  });
+  const dayKeys = Object.keys(dayGroups).sort().reverse(); // most recent first
+
+  // player name -> dayKey -> net amount (summed across sessions that day)
+  const playerRows  = {};
+  const playersSeen = new Set();
+  dayKeys.forEach(key => {
+    dayGroups[key].sessions.forEach(s => {
+      const money = getEffectiveMoney(s);
+      s.players.forEach(p => {
+        if (money[p.id] === undefined) return;
+        playersSeen.add(p.name);
+        playerRows[p.name] = playerRows[p.name] || {};
+        playerRows[p.name][key] = (playerRows[p.name][key] || 0) + money[p.id];
+      });
+    });
+  });
+  const totalOf = (name) => Object.values(playerRows[name]).reduce((s, v) => s + v, 0);
+  const playerNames = Array.from(playersSeen).sort((a, b) => totalOf(b) - totalOf(a));
+
+  const cellHtml = (val) => val === undefined
+    ? `<td style="padding:6px 10px;text-align:right;color:var(--text-muted)">—</td>`
+    : `<td style="padding:6px 10px;text-align:right;font-weight:600;color:${val >= 0 ? '#16a34a' : 'var(--danger)'}">${val >= 0 ? '+' : ''}${val}</td>`;
+
+  const headerCells = playerNames.map(name =>
+    `<th style="padding:6px 10px;text-align:right;font-size:13px;color:var(--text-muted);white-space:nowrap">${name}</th>`
+  ).join('');
+
+  const bodyRows = dayKeys.map(k => {
+    const cells = playerNames.map(name => cellHtml(playerRows[name][k])).join('');
+    return `<tr><td style="padding:6px 10px;font-weight:600;white-space:nowrap">${dayGroups[k].label}</td>${cells}</tr>`;
+  }).join('');
+
+  const totalCells = playerNames.map(name => {
+    const total = totalOf(name);
+    return `<td style="padding:6px 10px;text-align:right;font-weight:700;color:${total >= 0 ? '#16a34a' : 'var(--danger)'}">${total >= 0 ? '+' : ''}${total}</td>`;
+  }).join('');
+  const totalRow = `<tr style="border-top:2px solid var(--border)"><td style="padding:6px 10px;font-weight:700;white-space:nowrap">Total</td>${totalCells}</tr>`;
+
+  return `
+    <table style="border-collapse:collapse;width:100%;font-size:14px">
+      <thead>
+        <tr>
+          <th style="padding:6px 10px;text-align:left;font-size:13px;color:var(--text-muted)">Date</th>
+          ${headerCells}
+        </tr>
+      </thead>
+      <tbody>${bodyRows}${totalRow}</tbody>
+    </table>`;
+}
+
+/** Shows a Name × Date table of each player's net earnings per day, across all completed games. */
+function showEarningsByDate() {
+  const sessions = Store.getSessions().filter(s => s.status === 'completed' && s.date);
+  if (sessions.length === 0) {
+    showToast('No completed games yet', 'info');
+    return;
+  }
+
   showModal(`
     <div class="modal-header">
-      <h2>Clear All History?</h2>
+      <h2>Earnings by Date</h2>
       <button class="btn-icon" onclick="hideModal()">✕</button>
     </div>
-    <div class="modal-body">
-      <p style="color:var(--text-muted);font-size:15px">
-        This will permanently delete all completed games. Active games will not be affected.
-      </p>
-    </div>
+    <div class="modal-body" style="overflow-x:auto">${buildEarningsTable(sessions)}</div>
     <div class="modal-footer">
-      <button class="btn btn-outline" onclick="hideModal()">Cancel</button>
-      <button class="btn btn-danger" onclick="clearHistory()">Clear All</button>
+      <button class="btn btn-outline" onclick="hideModal()">Close</button>
     </div>
   `);
 }
 
-function clearHistory() {
-  Store.clearHistory();
+/** Shows archived (past-month) history grouped by month, each with its own earnings table. */
+function showArchive() {
+  const archived = Store.getArchive();
+
+  if (archived.length === 0) {
+    showModal(`
+      <div class="modal-header">
+        <h2>Archived History</h2>
+        <button class="btn-icon" onclick="hideModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="color:var(--text-muted);font-size:14px;text-align:center;padding:12px 0">
+          No archived history yet. Completed games are archived automatically at the start of each month.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" onclick="hideModal()">Close</button>
+      </div>
+    `);
+    return;
+  }
+
+  // Group archived sessions by month
+  const monthGroups = {}; // 'YYYY-MM' -> { label, sessions: [] }
+  archived.forEach(s => {
+    const d   = new Date(s.date);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    if (!monthGroups[key]) {
+      monthGroups[key] = { label: d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }), sessions: [] };
+    }
+    monthGroups[key].sessions.push(s);
+  });
+  const monthKeys = Object.keys(monthGroups).sort().reverse(); // most recent month first
+
+  const sectionsHtml = monthKeys.map((key, i) => `
+    <details ${i === 0 ? 'open' : ''} style="margin-bottom:12px">
+      <summary style="cursor:pointer;font-weight:700;font-size:15px;padding:6px 0">${monthGroups[key].label}</summary>
+      <div style="overflow-x:auto">${buildEarningsTable(monthGroups[key].sessions)}</div>
+    </details>
+  `).join('');
+
+  showModal(`
+    <div class="modal-header">
+      <h2>Archived History</h2>
+      <button class="btn-icon" onclick="hideModal()">✕</button>
+    </div>
+    <div class="modal-body">${sectionsHtml}</div>
+    <div class="modal-footer" style="justify-content:space-between">
+      <button class="btn btn-outline btn-danger" onclick="confirmDeleteArchive()">Delete Archive Permanently</button>
+      <button class="btn btn-outline" onclick="hideModal()">Close</button>
+    </div>
+  `);
+}
+
+function confirmDeleteArchive() {
+  showModal(`
+    <div class="modal-header">
+      <h2>Delete Archive?</h2>
+      <button class="btn-icon" onclick="hideModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="color:var(--text-muted);font-size:15px">
+        This will permanently delete all archived history. This cannot be undone.
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="showArchive()">Cancel</button>
+      <button class="btn btn-danger" onclick="deleteArchiveConfirmed()">Delete</button>
+    </div>
+  `);
+}
+
+function deleteArchiveConfirmed() {
+  Store.deleteArchive();
   hideModal();
-  renderHistory([]);
-  showToast('History cleared', 'info');
+  showToast('Archive deleted', 'info');
 }
 
 /* ============================================================
@@ -3109,6 +3274,8 @@ function renderHistory(params) {
     renderGame(params);
     return;
   }
+
+  Store.archiveOldSessions();
 
   setTitle('History');
   showBack(true, '/');
@@ -3177,9 +3344,9 @@ function renderHistory(params) {
              data-full-width-responsive="true"></ins>
         <script>(adsbygoogle = window.adsbygoogle || []).push({});</script>
       </div>
-      <div style="display:flex;justify-content:flex-end;margin-bottom:10px">
-        <button class="btn btn-outline btn-sm btn-danger"
-                onclick="confirmClearHistory()">Clear History</button>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:10px">
+        <button class="btn btn-outline btn-sm" onclick="showEarningsByDate()">📊 Earnings by Date</button>
+        <button class="btn btn-outline btn-sm" onclick="showArchive()">📁 Archive</button>
       </div>
       ${sessions.map(s => {
         const winner = getWinner(s);
@@ -3333,7 +3500,7 @@ document.addEventListener('DOMContentLoaded', () => {
     CloudSync.pull()
       .then(() => {})
       .catch(() => {})
-      .finally(() => { CloudSync.listen(); InactivityTimer.start(); updateUserBar(); Router.init(); });
+      .finally(() => { CloudSync.listen(); InactivityTimer.start(); updateUserBar(); Store.archiveOldSessions(); Router.init(); });
   });
 
   /* Register service worker for offline support / PWA */
