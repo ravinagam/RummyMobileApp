@@ -1610,6 +1610,7 @@ function renderGame(params) {
   const rejoined      = Object.keys(session.adjustments || {});
   const newPlayers    = session.newPlayers || [];
   const currentDealer = getCurrentDealer(session);
+  const lastDealer    = session.lastDealerId ? session.players.find(p => p.id === session.lastDealerId) : null;
   const activeRules   = isActive ? Store.getRules() : session.rules;
   const targetScore   = activeRules.targetScore || 201;
   const dropScore     = activeRules.dropScore   || 20;
@@ -1660,7 +1661,8 @@ function renderGame(params) {
       ${isActive ? `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;gap:8px;border-top:1px solid var(--border);margin-top:8px">
         <button id="btn-read-scores" onclick="readOutScores('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">🔊 Read Scores</button>
-        <span style="color:var(--text-muted);flex:1;text-align:center;font-size:12px;white-space:nowrap">Dealer <strong style="color:#15803d">${currentDealer ? currentDealer.name : '—'}</strong></span>
+        <button onclick="repeatLastAnnouncement()" title="Repeat last announcement" style="font-size:14px;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 10px;white-space:nowrap">🔁</button>
+        ${lastDealer ? `<span style="color:var(--text-muted);flex:1;text-align:center;font-size:11px;white-space:nowrap">Previous Dealer: <strong style="color:var(--text)">${lastDealer.name}</strong></span>` : ''}
         <button onclick="showUpdateDealerModal('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">Update Dealer</button>
       </div>` : ''}
     </div>`;
@@ -1739,7 +1741,12 @@ function buildScoreTable(session, isActive) {
     const isNoDrop    = !isOut && playerTotal >= noDropThreshold;
 
     const scoreCells = displayRounds.map(round => {
-      const score = round.scores[player.id] ?? 0;
+      const hasScore = Object.prototype.hasOwnProperty.call(round.scores, player.id);
+      if (!hasScore) {
+        // Player wasn't dealt in this round (already OUT, or joined later) — show a dash, not a fake 0.
+        return `<td class="score-cell" style="color:var(--text-muted)">—</td>`;
+      }
+      const score = round.scores[player.id];
       const zeroStyle = score === 0 ? 'background:#dcfce7;color:#15803d;font-weight:800;border-radius:4px;' : '';
       if (isActive) {
         return `<td class="score-cell" style="${zeroStyle}"
@@ -2272,16 +2279,35 @@ function submitRound(e, sessionId) {
   const knockedOut = session.knockedOut || [];
 
   // Advance dealer to the next player after whoever just dealt.
-  // If that next player is OUT, the dealer does NOT skip ahead — the
-  // same dealer deals again until the player after them is active.
   const prevDealerIdx = prevDealerId
     ? session.players.findIndex(p => p.id === prevDealerId)
     : session.players.findIndex(p => p.name === session.rules?.firstDealer);
   if (prevDealerIdx !== -1) {
-    if (knockedOut.includes(session.players[prevDealerIdx].id)) {
-      // The dealer who just dealt got knocked out this round — the deal
-      // passes backward to the nearest active player before them.
-      const n = session.players.length;
+    const n = session.players.length;
+    const dealerId = session.players[prevDealerIdx].id;
+    session.lastDealerId = dealerId; // whoever just finished dealing
+    const dealerIsOutThisRound = knockedOut.includes(dealerId);
+
+    // Walk forward from the dealer, skipping over players who were already
+    // OUT from an earlier round. Stop as soon as we hit either an active
+    // player (they're the new dealer) or a player who just went OUT THIS
+    // round (that blocks forward progress — see below).
+    let landedActiveId = null;
+    let blockedByNewOut = false;
+    for (let i = 1; i <= n; i++) {
+      const cand = session.players[(prevDealerIdx + i) % n];
+      if (!knockedOut.includes(cand.id)) { landedActiveId = cand.id; break; }
+      if (!beforeKO.includes(cand.id)) { blockedByNewOut = true; break; } // newly OUT this round
+      // else: already OUT from an earlier round — keep skipping forward
+    }
+
+    if (landedActiveId) {
+      // Reached an active player by skipping only already-OUT players.
+      session.nextDealerId = landedActiveId;
+    } else if (dealerIsOutThisRound) {
+      // Blocked by a newly-OUT player (or wrapped around), and the dealer
+      // who just dealt is also OUT this round — pass the deal backward to
+      // the nearest active player before them.
       for (let i = 1; i <= n; i++) {
         const prev = session.players[(prevDealerIdx - i + n) % n];
         if (!knockedOut.includes(prev.id)) {
@@ -2290,10 +2316,9 @@ function submitRound(e, sessionId) {
         }
       }
     } else {
-      const immediateNext = session.players[(prevDealerIdx + 1) % session.players.length];
-      session.nextDealerId = knockedOut.includes(immediateNext.id)
-        ? session.players[prevDealerIdx].id
-        : immediateNext.id;
+      // Dealer is still active but blocked by a newly-OUT player ahead —
+      // the same dealer deals again.
+      session.nextDealerId = dealerId;
     }
   } else {
     // First round ever — fall back to simulation to find the next dealer
@@ -2309,15 +2334,21 @@ function submitRound(e, sessionId) {
     const names = newKO.map(id => session.players.find(p => p.id === id)?.name).join(', ');
     showToast(`${names} reached the target and is OUT!`, 'warning');
   }
-  announceNoDropZone(session);
+
+  const hattrickText = buildHattrickAnnouncement(session);
+  if (hattrickText) showToast(`🎩 ${hattrickText}`, 'success');
+  const announcement = [hattrickText, buildNoDropAnnouncement(session)].filter(Boolean).join(' ');
+  if (announcement) speakText(`Attention please. ${announcement}`);
 }
 
-let _activeUtterance = null; // keep a reference so Chrome can't garbage-collect it mid-speech
+let _activeUtterance    = null; // keep a reference so Chrome can't garbage-collect it mid-speech
+let _lastAnnouncement   = '';   // last spoken text, for the "Repeat" button
 
 /** Speaks `text` aloud using the app's sweet female voice, in place of whatever is currently speaking. */
 function speakText(text, onDone) {
   if (window.speechSynthesis.speaking) window.speechSynthesis.cancel();
   if (!text) return;
+  _lastAnnouncement = text;
 
   const speak = (voices) => {
     const utt = new SpeechSynthesisUtterance(text);
@@ -2348,8 +2379,17 @@ function speakText(text, onDone) {
   }
 }
 
-/** Announces every active player currently in the No Drop zone, right after a round is submitted. */
-function announceNoDropZone(session) {
+/** Replays whatever was last spoken (Read Scores, No Drop alert, hat trick, etc). */
+function repeatLastAnnouncement() {
+  if (!_lastAnnouncement) {
+    showToast('Nothing to repeat yet', 'info');
+    return;
+  }
+  speakText(_lastAnnouncement);
+}
+
+/** Builds the "No drop zone" announcement text, or '' if nobody currently qualifies. */
+function buildNoDropAnnouncement(session) {
   const activeRules     = Store.getRules();
   const targetScore     = activeRules.targetScore || 201;
   const dropScore       = activeRules.dropScore   || 20;
@@ -2360,11 +2400,23 @@ function announceNoDropZone(session) {
   const noDropPlayers = session.players.filter(p =>
     !knockedOut.includes(p.id) && (totals[p.id] ?? 0) >= noDropThreshold
   );
-  if (noDropPlayers.length === 0) return;
+  if (noDropPlayers.length === 0) return '';
 
   const parts = noDropPlayers.map(p => `${p.name}, ${totals[p.id] ?? 0}`);
-  const text  = `Attention please. No drop alert. ${parts.join('. ')}.`;
-  speakText(text);
+  return `No drop alert. ${parts.join('. ')}.`;
+}
+
+/** Builds a "Hat trick" announcement text if the same player just won 3 rounds in a row, else ''. */
+function buildHattrickAnnouncement(session) {
+  const rounds = session.rounds;
+  if (rounds.length < 3) return '';
+  const winnerOf = (round) => Object.entries(round.scores).find(([, score]) => score === 0)?.[0];
+  const last3 = rounds.slice(-3).map(winnerOf);
+  if (!last3[0] || last3[0] !== last3[1] || last3[1] !== last3[2]) return '';
+
+  const player = session.players.find(p => p.id === last3[0]);
+  if (!player) return '';
+  return `Hat trick! ${player.name} has won three rounds in a row!`;
 }
 
 function readOutScores(sessionId) {
