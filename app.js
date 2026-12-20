@@ -485,7 +485,7 @@ const Store = {
     const totals      = getPlayerTotals(session);
     const koRound     = session.knockedOutRound || {};
     const quitPlayers = session.quitPlayers || [];
-    session.knockedOut = (session.knockedOut || []).filter(pid => {
+    let ko = (session.knockedOut || []).filter(pid => {
       // Never restore a player who voluntarily quit
       if (quitPlayers.includes(pid)) return true;
       if (totals[pid] < session.rules.targetScore) {
@@ -494,6 +494,16 @@ const Store = {
       }
       return true;
     });
+
+    // An edited score can push a player newly over the target — mark them OUT too.
+    session.players.forEach(p => {
+      if (!ko.includes(p.id) && totals[p.id] >= session.rules.targetScore) {
+        ko.push(p.id);
+        koRound[p.id] = session.rounds.length;
+      }
+    });
+
+    session.knockedOut = ko;
     session.knockedOutRound = koRound;
   },
 
