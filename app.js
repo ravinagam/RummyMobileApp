@@ -558,8 +558,11 @@ function getEffectiveMoney(session) {
  * Sum of all amounts is always 0.
  */
 function calcSettlement(session) {
-  const totals      = getPlayerTotals(session);
-  const gameAmt     = (session.rules && session.rules.gameAmount) || 0;
+  const totals  = getPlayerTotals(session);
+  // While the game is still running, use the current Reward Points value from
+  // Rules (so an edit mid-game applies), not whatever was set when it started.
+  const liveRules = session.status === 'active' ? Store.getRules() : session.rules;
+  const gameAmt     = (liveRules && liveRules.gameAmount) || 0;
   const target      = (session.rules && session.rules.targetScore) || 201;
   const dropScore   = (session.rules && session.rules.dropScore) || 20;
   const rejoinCount = session.rejoinCount || {};
@@ -1530,7 +1533,13 @@ function handleSetupSubmit() {
   const firstDealer  = _setupSelected[dealerIdx]?.name || names[names.length - 1];
 
   const existing = Store.getActiveSession();
-  if (existing) Store.completeSession(existing.id);
+  if (existing) {
+    // Compute settlement before flipping status, so it uses the live Reward
+    // Points value (same as the manual End Game flow) instead of freezing
+    // to whatever was set when that game was created.
+    const money = getEffectiveMoney(existing);
+    Store.completeSession(existing.id, money);
+  }
 
   const session = Store.createSession(names, { targetScore, winCondition, gameAmount, dropScore, midDropScore, fullCountScore, firstDealer });
   Router.navigate(`/game/${session.id}`);
@@ -1624,7 +1633,9 @@ function renderGame(params) {
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)"></span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Total</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Remaining</span>
-        <span style="border-left:1px solid rgba(255,255,255,0.4)"></span>
+        <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">${isActive
+          ? `<button onclick="showReorderPlayersModal('${session.id}')" title="Reorder players" style="background:none;border:none;color:#fff;font-size:16px;cursor:pointer;padding:0">🔀</button>`
+          : ''}</span>
       </div>
       ${orderedPlayers.map((p, i) => {
         const isOut      = knockedOut.includes(p.id);
@@ -1748,14 +1759,18 @@ function buildScoreTable(session, isActive) {
       }
       const score = round.scores[player.id];
       const zeroStyle = score === 0 ? 'background:#dcfce7;color:#15803d;font-weight:800;border-radius:4px;' : '';
+      const wasDealer = session.dealerByRound?.[round.number] === player.id;
+      const scoreHtml = wasDealer
+        ? `<span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;border:2px solid #6366f1;">${score}</span>`
+        : `${score}`;
       if (isActive) {
         return `<td class="score-cell" style="${zeroStyle}"
                     data-session="${session.id}"
                     data-round="${round.id}"
                     data-player="${player.id}"
-                    onclick="startEditScore(this)">${score}</td>`;
+                    onclick="startEditScore(this)">${scoreHtml}</td>`;
       }
-      return `<td class="score-cell" style="${zeroStyle}">${score}</td>`;
+      return `<td class="score-cell" style="${zeroStyle}">${scoreHtml}</td>`;
     }).join('');
 
     const nameLabel = `${player.name}${isNew ? ' <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>' : hasRejoined ? ' <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#dcfce7;color:#15803d;border-color:#86efac">R</span>' : ''}`;
@@ -2286,6 +2301,8 @@ function submitRound(e, sessionId) {
     const n = session.players.length;
     const dealerId = session.players[prevDealerIdx].id;
     session.lastDealerId = dealerId; // whoever just finished dealing
+    session.dealerByRound = session.dealerByRound || {};
+    session.dealerByRound[session.rounds[session.rounds.length - 1].number] = dealerId; // who dealt this round, for the score table circle
     const dealerIsOutThisRound = knockedOut.includes(dealerId);
 
     // Walk forward from the dealer, skipping over players who were already
@@ -2444,6 +2461,75 @@ function readOutScores(sessionId) {
 
   if (btn) btn.textContent = '⏹ Stop';
   speakText(text, () => { if (btn) btn.textContent = '🔊 Read Scores'; });
+}
+
+let _reorderSnapshot = null; // original player-order, so "Cancel" can undo in-progress moves
+
+/** Shows a reorderable list of players for this session — changes dealing/turn order going forward. */
+function showReorderPlayersModal(sessionId, isFreshOpen) {
+  const session = Store.getSession(sessionId);
+  if (!session) return;
+
+  if (isFreshOpen !== false) {
+    _reorderSnapshot = session.players.map(p => p.id); // remember order as of opening the modal
+  }
+
+  const totals = getPlayerTotals(session);
+  const n      = session.players.length;
+  const rowsHtml = session.players.map((p, i) => `
+    <div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--border)">
+      <span style="width:20px;color:var(--text-muted);font-size:13px">${i + 1}.</span>
+      <span style="flex:1;font-weight:600">${p.name}</span>
+      <span style="color:var(--text-muted);font-size:12px">${totals[p.id] ?? 0}</span>
+      <button ${i === 0 ? 'disabled' : ''}
+              style="width:32px;height:32px;border:none;border-radius:8px;background:#6366f1;color:#fff;font-size:14px;cursor:pointer;opacity:${i === 0 ? '.3' : '1'}"
+              onclick="moveSessionPlayer('${sessionId}',${i},-1)">▲</button>
+      <button ${i === n - 1 ? 'disabled' : ''}
+              style="width:32px;height:32px;border:none;border-radius:8px;background:#6366f1;color:#fff;font-size:14px;cursor:pointer;opacity:${i === n - 1 ? '.3' : '1'}"
+              onclick="moveSessionPlayer('${sessionId}',${i},1)">▼</button>
+    </div>`).join('');
+
+  showModal(`
+    <div class="modal-header">
+      <h2>Reorder Players</h2>
+      <button class="btn-icon" onclick="cancelReorderPlayers('${sessionId}')">✕</button>
+    </div>
+    <div class="modal-body" style="padding:0">
+      <p style="font-size:12px;color:var(--text-muted);padding:10px 10px 0">
+        Use ▲▼ to change dealing/turn order. Takes effect from the next round.
+      </p>
+      <div style="margin-top:8px">${rowsHtml}</div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" style="flex:1" onclick="cancelReorderPlayers('${sessionId}')">Cancel</button>
+      <button class="btn btn-primary" style="flex:1" onclick="_reorderSnapshot=null;hideModal();renderGame(['${sessionId}'])">Done</button>
+    </div>
+  `);
+}
+
+/** Restores the player order to what it was when the reorder modal was first opened. */
+function cancelReorderPlayers(sessionId) {
+  const session = Store.getSession(sessionId);
+  if (session && _reorderSnapshot) {
+    session.players = _reorderSnapshot.map(id => session.players.find(p => p.id === id));
+    Store.saveSession(session);
+  }
+  _reorderSnapshot = null;
+  hideModal();
+  renderGame([sessionId]);
+}
+
+/** Swaps player at `index` with its neighbor (direction -1 = up, +1 = down), then re-shows the reorder modal. */
+function moveSessionPlayer(sessionId, index, direction) {
+  const session = Store.getSession(sessionId);
+  if (!session) return;
+  const newIndex = index + direction;
+  if (newIndex < 0 || newIndex >= session.players.length) return;
+
+  const players = session.players;
+  [players[index], players[newIndex]] = [players[newIndex], players[index]];
+  Store.saveSession(session);
+  showReorderPlayersModal(sessionId, false);
 }
 
 function showUpdateDealerModal(sessionId) {
