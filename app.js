@@ -1638,7 +1638,7 @@ function renderGame(params) {
   const orderedPlayers = session.players.map(p => ({ ...p, total: totals[p.id] ?? 0 }));
   const rankHtml = `
     <div class="rank-list" style="margin-bottom:14px">
-      <div style="display:grid;grid-template-columns:1fr 44px 64px 72px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
+      <div style="display:grid;grid-template-columns:1fr 68px 64px 72px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
         <span style="text-align:center">Player</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)"></span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Total</span>
@@ -1659,19 +1659,25 @@ function renderGame(params) {
                          : isNoDrop ? 'rank-danger'
                          : isDealer ? 'rank-dealer'
                          : '';
-        const badge = isNoDrop
-          ? `<span class="badge badge-out" style="background:#fee2e2;color:var(--danger);border-color:#fca5a5">ND</span>`
-          : isOut ? `<span class="badge badge-out">OUT</span>`
-          : isNew ? `<span class="badge badge-rejoin" style="background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>`
-          : hasRejoined ? `<span class="badge badge-rejoin" style="background:#dcfce7;color:#15803d;border-color:#86efac">R</span>`
-          : '';
+        // Badges are not mutually exclusive — e.g. a rejoined player who
+        // reaches No Drop should show both "R" and "ND" side by side.
+        const badgeStyle = 'padding:1px 5px;font-size:10px';
+        const badges = [];
+        if (isOut) {
+          badges.push(`<span class="badge badge-out" style="${badgeStyle}">OUT</span>`);
+        } else {
+          if (isNoDrop) badges.push(`<span class="badge badge-out" style="${badgeStyle};background:#fee2e2;color:var(--danger);border-color:#fca5a5">ND</span>`);
+          if (isNew) badges.push(`<span class="badge badge-rejoin" style="${badgeStyle};background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>`);
+          else if (hasRejoined) badges.push(`<span class="badge badge-rejoin" style="${badgeStyle};background:#dcfce7;color:#15803d;border-color:#86efac">R</span>`);
+        }
+        const badge = `<span style="display:inline-flex;gap:3px;flex-wrap:wrap;justify-content:flex-end">${badges.join('')}</span>`;
         const actionBtn = isActive && isOut
           ? `<button class="btn btn-sm" style="background:#16a34a;color:#fff;border:1.5px solid #15803d;font-size:11px;padding:3px 6px;min-width:48px" onclick="rejoinPlayer('${session.id}','${p.id}')">Rejoin</button>`
           : isActive && !isOut
           ? `<button class="btn btn-sm" style="background:#fef08a;color:#854d0e;border:1.5px solid #eab308;font-size:11px;padding:3px 6px;min-width:48px" onclick="quitPlayer('${session.id}','${p.id}')">Quit</button>`
           : '';
         return `
-          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 44px 64px 72px 58px;align-items:center;gap:0;padding:4px 8px">
+          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 68px 64px 72px 58px;align-items:center;gap:0;padding:4px 8px">
             <span class="rank-name" style="display:flex;align-items:center;gap:6px"><span class="rank-pos">${i + 1}</span>${p.name}${isDealer ? `<span class="badge badge-dealer">Dealer</span>` : ''}</span>
             <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${badge}</span>
             <span class="rank-score" style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${p.total}</span>
