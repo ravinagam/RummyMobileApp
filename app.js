@@ -465,6 +465,10 @@ const Store = {
     if (!session) return;
     const round = session.rounds.find(r => r.id === roundId);
     if (!round) return;
+    if (round.scores[playerId] !== newScore) {
+      round.edited = round.edited || {};
+      round.edited[playerId] = true;
+    }
     round.scores[playerId] = newScore;
     this._recomputeKnockedOut(session);
     this.saveSession(session);
@@ -475,6 +479,10 @@ const Store = {
     if (!session) return;
     const round = session.rounds.find(r => r.id === roundId);
     if (!round) return;
+    round.edited = round.edited || {};
+    Object.keys(scores).forEach(pid => {
+      if (round.scores[pid] !== scores[pid]) round.edited[pid] = true;
+    });
     round.scores = { ...scores };
     this._recomputeKnockedOut(session);
     this.saveSession(session);
@@ -1638,11 +1646,11 @@ function renderGame(params) {
   const orderedPlayers = session.players.map(p => ({ ...p, total: totals[p.id] ?? 0 }));
   const rankHtml = `
     <div class="rank-list" style="margin-bottom:14px">
-      <div style="display:grid;grid-template-columns:1fr 68px 64px 72px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
+      <div style="display:grid;grid-template-columns:1fr 68px 48px 56px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
         <span style="text-align:center">Player</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)"></span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Total</span>
-        <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Remaining</span>
+        <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Balance</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">${isActive
           ? `<button onclick="showReorderPlayersModal('${session.id}')" title="Reorder players" style="background:none;border:none;color:#fff;font-size:16px;cursor:pointer;padding:0">🔀</button>`
           : ''}</span>
@@ -1677,7 +1685,7 @@ function renderGame(params) {
           ? `<button class="btn btn-sm" style="background:#fef08a;color:#854d0e;border:1.5px solid #eab308;font-size:11px;padding:3px 6px;min-width:48px" onclick="quitPlayer('${session.id}','${p.id}')">Quit</button>`
           : '';
         return `
-          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 68px 64px 72px 58px;align-items:center;gap:0;padding:4px 8px">
+          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 68px 48px 56px 58px;align-items:center;gap:0;padding:4px 8px">
             <span class="rank-name" style="display:flex;align-items:center;gap:6px"><span class="rank-pos">${i + 1}</span>${p.name}${isDealer ? `<span class="badge badge-dealer">Dealer</span>` : ''}</span>
             <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${badge}</span>
             <span class="rank-score" style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${p.total}</span>
@@ -1718,8 +1726,8 @@ function renderGame(params) {
       ${completedHtml}
       <div class="game-rank-section">${rankHtml}</div>
       <div class="game-scroll-area">
-        ${isActive ? `<div class="score-table-wrapper">${tableHtml}</div>` : ''}
-        ${isActive ? legendHtml : ''}
+        <div class="score-table-wrapper">${tableHtml}</div>
+        ${legendHtml}
       </div>
       <div class="game-bottom-bar">${isActive ? `
         <div style="display:flex;align-items:center;gap:6px;padding:8px 12px">
@@ -1775,18 +1783,20 @@ function buildScoreTable(session, isActive) {
       }
       const score = round.scores[player.id];
       const zeroStyle = score === 0 ? 'background:#dcfce7;color:#15803d;font-weight:800;border-radius:4px;' : '';
+      const wasEdited = !!round.edited?.[player.id];
+      const editedStyle = wasEdited ? 'box-shadow:inset 0 0 0 2px #f59e0b;' : '';
       const wasDealer = session.dealerByRound?.[round.number] === player.id;
-      const scoreHtml = wasDealer
+      const scoreHtml = (wasDealer
         ? `<span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;border:2px solid #6366f1;">${score}</span>`
-        : `${score}`;
+        : `${score}`) + (wasEdited ? `<sup title="Edited" style="color:#d97706;font-size:9px;margin-left:1px">✎</sup>` : '');
       if (isActive) {
-        return `<td class="score-cell" style="${zeroStyle}"
+        return `<td class="score-cell" style="${zeroStyle}${editedStyle}"
                     data-session="${session.id}"
                     data-round="${round.id}"
                     data-player="${player.id}"
                     onclick="startEditScore(this)">${scoreHtml}</td>`;
       }
-      return `<td class="score-cell" style="${zeroStyle}">${scoreHtml}</td>`;
+      return `<td class="score-cell" style="${zeroStyle}${editedStyle}">${scoreHtml}</td>`;
     }).join('');
 
     const nameLabel = `${player.name}${isNew ? ' <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>' : hasRejoined ? ' <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#dcfce7;color:#15803d;border-color:#86efac">R</span>' : ''}`;
@@ -2618,6 +2628,8 @@ function confirmEndGame(sessionId) {
           ${isOut ? `<span class="badge badge-out" style="font-size:11px">OUT</span>` : ''}
           ${isWinner ? `<span class="badge badge-winner" style="font-size:11px">🏆</span>` : ''}
         </div>
+        <button type="button" onclick="toggleMoneySign(this)" title="Toggle +/-"
+                style="width:28px;height:28px;border:none;border-radius:6px;background:#6366f1;color:#fff;font-size:14px;font-weight:700;cursor:pointer;flex-shrink:0">±</button>
         <input type="text" inputmode="numeric" class="input money-input" data-player="${p.id}"
                value="${defaultAmt}" placeholder="0" style="text-align:right"
                onfocus="this.setSelectionRange(this.value.length,this.value.length)"
@@ -3203,6 +3215,16 @@ function confirmRejoin(sessionId, playerId, currentTotal) {
   hideModal();
   renderGame([sessionId]);
   showToast(`${player?.name ?? 'Player'} rejoined with score ${newScore}!`, 'success');
+}
+
+/** Flips the sign of the money input next to this button — works around mobile numeric keypads having no "-" key. */
+function toggleMoneySign(button) {
+  const input = button.nextElementSibling;
+  if (!input) return;
+  const val = parseFloat(input.value);
+  if (isNaN(val) || val === 0) { input.focus(); return; }
+  input.value = -val;
+  updateSettlementTotal();
 }
 
 function updateSettlementTotal() {
