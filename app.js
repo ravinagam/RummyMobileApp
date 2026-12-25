@@ -366,7 +366,8 @@ const Store = {
     const round = {
       id: uuid(),
       number: session.rounds.length + 1,
-      scores: { ...scores }
+      scores: { ...scores },
+      createdAt: new Date().toISOString()
     };
     session.rounds.push(round);
 
@@ -468,6 +469,7 @@ const Store = {
     if (round.scores[playerId] !== newScore) {
       round.edited = round.edited || {};
       round.edited[playerId] = true;
+      this._logAudit(session, round, playerId, round.scores[playerId], newScore);
     }
     round.scores[playerId] = newScore;
     this._recomputeKnockedOut(session);
@@ -481,11 +483,33 @@ const Store = {
     if (!round) return;
     round.edited = round.edited || {};
     Object.keys(scores).forEach(pid => {
-      if (round.scores[pid] !== scores[pid]) round.edited[pid] = true;
+      if (round.scores[pid] !== scores[pid]) {
+        round.edited[pid] = true;
+        this._logAudit(session, round, pid, round.scores[pid], scores[pid]);
+      }
     });
     round.scores = { ...scores };
     this._recomputeKnockedOut(session);
     this.saveSession(session);
+  },
+
+  /* Appends one entry to the session's score-edit audit log.
+     "editedBy" is the current device login — see getCurrentUserLabel().
+     "originalAt" is when the round was first submitted (missing for rounds
+     recorded before this field existed); "modifiedAt" is this edit's time. */
+  _logAudit(session, round, playerId, oldValue, newValue) {
+    const player = session.players.find(p => p.id === playerId);
+    session.auditLog = session.auditLog || [];
+    session.auditLog.push({
+      playerId,
+      playerName: player ? player.name : 'Unknown',
+      roundNumber: round.number,
+      oldValue: oldValue ?? null,
+      newValue,
+      editedBy: getCurrentUserLabel(),
+      originalAt: round.createdAt || null,
+      modifiedAt: new Date().toISOString()
+    });
   },
 
   _recomputeKnockedOut(session) {
@@ -921,6 +945,15 @@ function toFirebaseEmail(username) {
 
 function displayUsername(email) {
   return email ? email.replace('@rummy.app', '') : '';
+}
+
+/* Label for "who made this change" in the audit log.
+   TODO (multi-user login): once accounts can join a shared game, replace this
+   with the actual per-editor identity rather than the single device login. */
+function getCurrentUserLabel() {
+  if (Auth._user && Auth._user.displayName) return Auth._user.displayName;
+  if (Auth.email) return displayUsername(Auth.email);
+  return 'Unknown';
 }
 
 function handleSignIn() {
@@ -1695,10 +1728,14 @@ function renderGame(params) {
       }).join('')}
       ${isActive ? `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;gap:8px;border-top:1px solid var(--border);margin-top:8px">
-        <button id="btn-read-scores" onclick="readOutScores('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">🔊 Read Scores</button>
+        <button id="btn-read-scores" onclick="readOutScores('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">🔊 Scores</button>
         <button onclick="repeatLastAnnouncement()" title="Repeat last announcement" style="font-size:14px;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 10px;white-space:nowrap">🔁</button>
-        ${lastDealer ? `<span style="color:var(--text-muted);flex:1;text-align:center;font-size:11px;white-space:nowrap">Previous Dealer: <strong style="color:var(--text)">${lastDealer.name}</strong></span>` : ''}
+        ${lastDealer ? `<span style="color:var(--text-muted);flex:1;text-align:center;font-size:10px;line-height:1.3">Previous Dealer<br><strong style="color:var(--text);font-size:12px">${lastDealer.name}</strong></span>` : ''}
         <button onclick="showUpdateDealerModal('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">Update Dealer</button>
+        <button onclick="showAuditLog('${session.id}')" title="Score edit history" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 10px;white-space:nowrap">🔍 Audit</button>
+      </div>` : (session.auditLog && session.auditLog.length > 0) ? `
+      <div style="display:flex;justify-content:center;padding:8px 10px;border-top:1px solid var(--border);margin-top:8px">
+        <button onclick="showAuditLog('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">🔍 Audit</button>
       </div>` : ''}
     </div>`;
 
@@ -1786,9 +1823,9 @@ function buildScoreTable(session, isActive) {
       const wasEdited = !!round.edited?.[player.id];
       const editedStyle = wasEdited ? 'box-shadow:inset 0 0 0 2px #f59e0b;' : '';
       const wasDealer = session.dealerByRound?.[round.number] === player.id;
-      const scoreHtml = (wasDealer
+      const scoreHtml = wasDealer
         ? `<span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;border:2px solid #6366f1;">${score}</span>`
-        : `${score}`) + (wasEdited ? `<sup title="Edited" style="color:#d97706;font-size:9px;margin-left:1px">✎</sup>` : '');
+        : `${score}`;
       if (isActive) {
         return `<td class="score-cell" style="${zeroStyle}${editedStyle}"
                     data-session="${session.id}"
@@ -1927,42 +1964,61 @@ function saveEditedRound(sessionId, roundId) {
   showToast('Round updated!', 'success');
 }
 
-/* Inline score editing */
+/* Score editing — tapping a cell opens a popup with the current value, a new-value box, Cancel/Confirm. */
 function startEditScore(cell) {
-  if (cell.querySelector('input')) return; // already editing
+  const sessionId = cell.dataset.session;
+  const roundId   = cell.dataset.round;
+  const playerId  = cell.dataset.player;
+  const session   = Store.getSession(sessionId);
+  if (!session) return;
+  const round  = session.rounds.find(r => r.id === roundId);
+  const player = session.players.find(p => p.id === playerId);
+  if (!round || !player) return;
+  const original = round.scores[playerId];
 
-  const original = cell.textContent.trim();
-  const input    = document.createElement('input');
-  input.type      = 'number';
-  input.value     = original;
-  input.className = 'score-input';
-
-  cell.textContent = '';
-  cell.appendChild(input);
+  showModal(`
+    <div class="modal-header">
+      <h2>Edit Score</h2>
+      <button class="btn-icon" onclick="hideModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="font-size:13px;color:var(--text-muted);margin-bottom:10px">${player.name} · Round ${round.number}</div>
+      <div class="form-group">
+        <label class="form-label">Current Value</label>
+        <input type="text" class="input" value="${original}" disabled style="opacity:.6">
+      </div>
+      <div class="form-group">
+        <label class="form-label">New Value</label>
+        <input type="number" class="input" id="edit-score-input" value="${original}" autofocus>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" style="flex:1" onclick="hideModal()">Cancel</button>
+      <button class="btn btn-primary" style="flex:1" onclick="confirmEditScore('${sessionId}','${roundId}','${playerId}')">Confirm</button>
+    </div>
+  `);
+  const input = document.getElementById('edit-score-input');
   input.focus();
   input.select();
+}
 
-  const save = () => {
-    const val = parseInt(input.value);
-    if (input.value.trim() === '' || isNaN(val)) {
-      cell.textContent = original;
-      return;
-    }
-    Store.updateScore(
-      cell.dataset.session,
-      cell.dataset.round,
-      cell.dataset.player,
-      val
-    );
-    renderGame([cell.dataset.session]);
-    showToast('Score updated', 'success');
-  };
-
-  input.addEventListener('blur', save);
-  input.addEventListener('keydown', e => {
-    if (e.key === 'Enter')  { e.preventDefault(); input.blur(); }
-    if (e.key === 'Escape') { cell.textContent = original; }
-  });
+function confirmEditScore(sessionId, roundId, playerId) {
+  const input = document.getElementById('edit-score-input');
+  let val = parseInt(input.value);
+  if (input.value.trim() === '' || isNaN(val)) {
+    showToast('Enter a valid score', 'warning');
+    return;
+  }
+  const session   = Store.getSession(sessionId);
+  const fullCount = session?.rules?.fullCountScore ?? 80;
+  if (val > fullCount) {
+    val = fullCount;
+    showToast(`Max score is full count (${fullCount})`, 'warning');
+  }
+  Store.updateScore(sessionId, roundId, playerId, val);
+  hideModal();
+  renderGame([sessionId]);
+  showToast('Score updated', 'success');
 }
 
 /* Fill a score input with a preset drop value and re-run live validation */
@@ -2468,7 +2524,7 @@ function readOutScores(sessionId) {
   // If already speaking, stop
   if (window.speechSynthesis.speaking) {
     window.speechSynthesis.cancel();
-    if (btn) btn.textContent = '🔊 Read Scores';
+    if (btn) btn.textContent = '🔊 Scores';
     return;
   }
 
@@ -2486,7 +2542,7 @@ function readOutScores(sessionId) {
   const text = parts.join('. ');
 
   if (btn) btn.textContent = '⏹ Stop';
-  speakText(text, () => { if (btn) btn.textContent = '🔊 Read Scores'; });
+  speakText(text, () => { if (btn) btn.textContent = '🔊 Scores'; });
 }
 
 let _reorderSnapshot = null; // original player-order, so "Cancel" can undo in-progress moves
@@ -2556,6 +2612,62 @@ function moveSessionPlayer(sessionId, index, direction) {
   [players[index], players[newIndex]] = [players[newIndex], players[index]];
   Store.saveSession(session);
   showReorderPlayersModal(sessionId, false);
+}
+
+/* Shows the score-edit audit log for this game — who/which round/old→new value.
+   "Edited By" shows the device login username for now; once multi-user login
+   lands, this should show the actual per-editor identity instead. */
+/* Compact time-only label for the audit table, e.g. "2:30 PM" (no date, to save column width). */
+function formatAuditTime(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+}
+
+function showAuditLog(sessionId) {
+  const session = Store.getSession(sessionId);
+  if (!session) return;
+  const entries = (session.auditLog || []).slice().reverse(); // most recent first
+
+  const bodyHtml = entries.length > 0 ? `
+    <table class="audit-table" style="width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap">
+      <thead>
+        <tr style="border-bottom:2px solid var(--border)">
+          <th style="text-align:left;padding:6px 8px;color:var(--text-muted)">Player</th>
+          <th style="text-align:center;padding:6px 8px;color:var(--text-muted)">Round</th>
+          <th style="text-align:center;padding:6px 8px;color:var(--text-muted)">Old</th>
+          <th style="text-align:center;padding:6px 8px;color:var(--text-muted)">New</th>
+          <th style="text-align:left;padding:6px 8px;color:var(--text-muted)">Original Time</th>
+          <th style="text-align:left;padding:6px 8px;color:var(--text-muted)">Modified Time</th>
+          <th style="text-align:left;padding:6px 8px;color:var(--text-muted)">Modified By</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${entries.map(e => `
+        <tr style="border-bottom:1px solid var(--border)">
+          <td style="padding:6px 8px;font-weight:700;color:var(--text)">${e.playerName}</td>
+          <td style="text-align:center;padding:6px 8px;color:var(--text-muted)">R${e.roundNumber}</td>
+          <td style="text-align:center;padding:6px 8px;color:var(--text-muted);text-decoration:line-through">${e.oldValue ?? '—'}</td>
+          <td style="text-align:center;padding:6px 8px;font-weight:700;color:var(--primary)">${e.newValue}</td>
+          <td style="padding:6px 8px;color:var(--text-muted)">${formatAuditTime(e.originalAt)}</td>
+          <td style="padding:6px 8px;color:var(--text-muted)">${formatAuditTime(e.modifiedAt)}</td>
+          <td style="padding:6px 8px;color:var(--text-muted)">${e.editedBy || 'Unknown'}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>` : `
+    <div class="empty-state" style="padding:24px">
+      <p>No score edits yet in this game.</p>
+    </div>`;
+
+  showModal(`
+    <div class="modal-header">
+      <h2>Score Audit Log</h2>
+      <button class="btn-icon" onclick="hideModal()">✕</button>
+    </div>
+    <div class="modal-body" style="max-height:60vh;overflow:auto;padding:0 16px">${bodyHtml}</div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" style="flex:1" onclick="hideModal()">Close</button>
+    </div>
+  `);
 }
 
 function showUpdateDealerModal(sessionId) {
@@ -3635,6 +3747,14 @@ function buyMeChai() {
 document.addEventListener('DOMContentLoaded', () => {
   /* Warm up speechSynthesis voices so the first auto-announcement isn't silently dropped */
   window.speechSynthesis.getVoices();
+
+  /* Keep --vvh in sync with the visual viewport so modals (.modal-overlay) resize
+     above an on-screen keyboard instead of being hidden behind it. */
+  if (window.visualViewport) {
+    const updateVVH = () => document.documentElement.style.setProperty('--vvh', `${window.visualViewport.height}px`);
+    window.visualViewport.addEventListener('resize', updateVVH);
+    updateVVH();
+  }
 
   /* Back button */
   document.getElementById('btn-back').addEventListener('click', () => {
