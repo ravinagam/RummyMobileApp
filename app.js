@@ -739,11 +739,27 @@ const Router = {
    UI HELPERS
    ============================================================ */
 
+/* Reserve exactly as much top space in #page-content as the fixed header (+ user-bar,
+   if shown) actually renders at, measured directly from the DOM. A guessed constant
+   here previously drifted from the real rendered height and hid the first bit of
+   page content (e.g. the Home screen's "+ New Game" button) behind the fixed bars. */
+function syncPageContentOffset() {
+  const header  = document.querySelector('.app-header');
+  const userBar = document.getElementById('user-bar');
+  const pc      = document.getElementById('page-content');
+  if (!header || !pc) return;
+  let h = header.offsetHeight;
+  if (userBar && !userBar.hidden) h += userBar.offsetHeight;
+  const isGameActive = document.body.classList.contains('game-active');
+  pc.style.paddingTop = isGameActive ? `${h}px` : `${h + 16}px`;
+}
+
 function setContent(html) {
   document.body.classList.remove('game-active');
   const pc = document.getElementById('page-content');
   pc.classList.remove('game-mode');
   pc.innerHTML = html;
+  syncPageContentOffset();
 }
 
 function setTitle(title) {
@@ -756,21 +772,52 @@ function showBack(show, href) {
   btn._href = href || '/';
 }
 
+let _scrollLockY = 0;
+let _scrollLocked = false;
+
+/* iOS Safari scrolls the real page (not just the keyboard) when an input inside
+   a position:fixed element is focused, which drags our fixed modal-overlay up
+   and reveals the page behind it. Pinning the body in place while a modal is
+   open prevents that page-scroll from happening at all. */
+function lockBodyScroll() {
+  if (_scrollLocked) return;
+  _scrollLocked = true;
+  _scrollLockY = window.scrollY || window.pageYOffset || 0;
+  document.body.style.position = 'fixed';
+  document.body.style.top   = `-${_scrollLockY}px`;
+  document.body.style.left  = '0';
+  document.body.style.right = '0';
+  document.body.style.width = '100%';
+}
+
+function unlockBodyScroll() {
+  if (!_scrollLocked) return;
+  _scrollLocked = false;
+  document.body.style.position = '';
+  document.body.style.top   = '';
+  document.body.style.left  = '';
+  document.body.style.right = '';
+  document.body.style.width = '';
+  window.scrollTo(0, _scrollLockY);
+}
+
 function showModal(html, alignTop = false) {
   document.getElementById('modal').innerHTML = html;
   const overlay = document.getElementById('modal-overlay');
   overlay.classList.remove('hidden');
   overlay.style.alignItems = alignTop ? 'flex-start' : '';
   overlay.style.paddingTop = alignTop ? '16px' : '';
-  // Focus first input after render
+  lockBodyScroll();
+  // Focus first enabled input after render (skip disabled ones, e.g. an OUT player's score box)
   setTimeout(() => {
-    const first = document.querySelector('#modal input');
-    if (first) first.focus();
+    const first = document.querySelector('#modal input:not([disabled])');
+    if (first) { first.focus(); first.select?.(); }
   }, 50);
 }
 
 function hideModal() {
   document.getElementById('modal-overlay').classList.add('hidden');
+  unlockBodyScroll();
 }
 
 function exportData() {
@@ -1012,9 +1059,12 @@ function updateUserBar() {
     const name = Auth._user && Auth._user.displayName ? Auth._user.displayName : displayUsername(Auth.email);
     nameEl.textContent = `Signed in as ${name}`;
     bar.hidden = false;
+    document.body.classList.add('signed-in'); // kept for any CSS fallback; the real spacing is measured below
   } else {
     bar.hidden = true;
+    document.body.classList.remove('signed-in');
   }
+  syncPageContentOffset();
 }
 
 function handleSignOut() {
@@ -1483,9 +1533,15 @@ function renderSetup() {
   }
 
   _setupSelected = [];
+  const currentGameAmount = Store.getRules().gameAmount || 0;
 
   setContent(`
     <div>
+      <div class="form-group" style="background:var(--primary-light);border:1.5px solid var(--primary);border-radius:10px;padding:10px 12px;margin-bottom:14px">
+        <label class="form-label" style="color:var(--primary-dark);font-weight:700">💰 Reward Points</label>
+        <input type="number" class="input" id="setup-game-amount" value="${currentGameAmount}" min="0"
+               style="font-weight:700;font-size:16px">
+      </div>
       <div class="form-section">
         <h2 class="section-title">Select Players <span style="font-size:12px;font-weight:normal;color:var(--text-muted)">(min 2, max 7)</span></h2>
         <div id="setup-players"></div>
@@ -1572,10 +1628,14 @@ function handleSetupSubmit() {
   const rules          = Store.getRules();
   const targetScore    = rules.targetScore;
   const winCondition   = 'lowest';
-  const gameAmount     = rules.gameAmount;
   const dropScore      = rules.dropScore;
   const midDropScore   = rules.midDropScore;
   const fullCountScore = rules.fullCountScore;
+
+  // Reward Points can be adjusted right here before starting; persist it as the new default too.
+  const amountInput = document.getElementById('setup-game-amount');
+  const gameAmount  = amountInput ? (parseInt(amountInput.value) || 0) : rules.gameAmount;
+  if (gameAmount !== rules.gameAmount) Store.saveRules({ ...rules, gameAmount });
 
   const checkedRadio = document.querySelector('#setup-players .dealer-radio:checked');
   const dealerIdx    = checkedRadio
@@ -1650,6 +1710,7 @@ function renderGame(params) {
       <div class="card card-completed">
         <div class="winner-name">🏆 ${winner ? winner.name : '—'}</div>
       </div>
+      <button class="btn btn-primary btn-block" style="margin:10px 0" onclick="Router.navigate('/setup')">+ New Game</button>
       ${settlementHtml}
       <div style="margin:10px 0;text-align:center;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:10px">
         <p style="font-size:12px;color:#92400e;margin:0 0 6px">Had a great game? Support the developer!</p>
@@ -1677,7 +1738,20 @@ function renderGame(params) {
   const noDropThreshold = targetScore - dropScore;
   // Use original player order, attach totals for display
   const orderedPlayers = session.players.map(p => ({ ...p, total: totals[p.id] ?? 0 }));
+
+  // Total reward pool = (players x reward) + (rejoins x reward) — shown on the active game screen only.
+  const gameAmount   = activeRules.gameAmount || 0;
+  const totalRejoins = Object.values(session.rejoinCount || {}).reduce((a, b) => a + b, 0);
+  const basePool      = session.players.length * gameAmount;
+  const rejoinPool     = totalRejoins * gameAmount;
+  const totalPool      = basePool + rejoinPool;
+  const rewardPoolHtml = isActive && gameAmount > 0 ? `
+    <div style="text-align:center;font-size:13px;font-weight:700;color:var(--text);background:var(--primary-light);border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin-bottom:8px">
+      Total Reward Pool: ${basePool}${rejoinPool > 0 ? ` + ${rejoinPool}` : ''} = ${totalPool}
+    </div>` : '';
+
   const rankHtml = `
+    ${rewardPoolHtml}
     <div class="rank-list" style="margin-bottom:14px">
       <div style="display:grid;grid-template-columns:1fr 68px 48px 56px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
         <span style="text-align:center">Player</span>
@@ -1709,7 +1783,10 @@ function renderGame(params) {
         } else {
           if (isNoDrop) badges.push(`<span class="badge badge-out" style="${badgeStyle};background:#fee2e2;color:var(--danger);border-color:#fca5a5">ND</span>`);
           if (isNew) badges.push(`<span class="badge badge-rejoin" style="${badgeStyle};background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>`);
-          else if (hasRejoined) badges.push(`<span class="badge badge-rejoin" style="${badgeStyle};background:#dcfce7;color:#15803d;border-color:#86efac">R</span>`);
+          else if (hasRejoined) {
+            const rejoinNum = session.rejoinCount?.[p.id] || 1;
+            badges.push(`<span class="badge badge-rejoin" style="${badgeStyle};background:#dcfce7;color:#15803d;border-color:#86efac">R<sup style="font-size:8px">${rejoinNum}</sup></span>`);
+          }
         }
         const badge = `<span style="display:inline-flex;gap:3px;flex-wrap:wrap;justify-content:flex-end">${badges.join('')}</span>`;
         const actionBtn = isActive && isOut
@@ -1782,6 +1859,7 @@ function renderGame(params) {
     </div>
   `);
   if (isActive) document.body.classList.add('game-active');
+  syncPageContentOffset(); // re-measure: setContent() ran before game-active was (re)applied above
 }
 
 function buildScoreTable(session, isActive) {
@@ -1811,21 +1889,32 @@ function buildScoreTable(session, isActive) {
     const hasRejoined = !isNew && rejoined.includes(player.id);
     const playerTotal = totals[player.id];
     const isNoDrop    = !isOut && playerTotal >= noDropThreshold;
+    const rejoinRoundsForPlayer = session.rejoinRounds?.[player.id] || [];
+    const rejoinStartScoresForPlayer = session.rejoinStartScore?.[player.id] || [];
 
     const scoreCells = displayRounds.map(round => {
-      const hasScore = Object.prototype.hasOwnProperty.call(round.scores, player.id);
+      // Label the round a player rejoined in as R1, R2, ... (in case they rejoin more than once)
+      const rejoinOccurrence = rejoinRoundsForPlayer.indexOf(round.number);
+      const wasEdited = !!round.edited?.[player.id];
+      // Show the resume score they rejoined with (matching the rank-list Total) in
+      // this round's cell, same as if it were their score here — unless it's since
+      // been manually edited, in which case respect that edit instead.
+      const useRejoinDisplay = rejoinOccurrence !== -1 && !wasEdited && rejoinStartScoresForPlayer[rejoinOccurrence] !== undefined;
+      const hasScore = useRejoinDisplay || Object.prototype.hasOwnProperty.call(round.scores, player.id);
       if (!hasScore) {
         // Player wasn't dealt in this round (already OUT, or joined later) — show a dash, not a fake 0.
         return `<td class="score-cell" style="color:var(--text-muted)">—</td>`;
       }
-      const score = round.scores[player.id];
+      const score = useRejoinDisplay ? rejoinStartScoresForPlayer[rejoinOccurrence] : round.scores[player.id];
       const zeroStyle = score === 0 ? 'background:#dcfce7;color:#15803d;font-weight:800;border-radius:4px;' : '';
-      const wasEdited = !!round.edited?.[player.id];
       const editedStyle = wasEdited ? 'box-shadow:inset 0 0 0 2px #f59e0b;' : '';
       const wasDealer = session.dealerByRound?.[round.number] === player.id;
-      const scoreHtml = wasDealer
+      const rejoinLabel = rejoinOccurrence !== -1
+        ? `<sup title="Rejoined" style="color:#15803d;font-size:9px;margin-left:1px">R${rejoinOccurrence + 1}</sup>`
+        : '';
+      const scoreHtml = (wasDealer
         ? `<span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;border:2px solid #6366f1;">${score}</span>`
-        : `${score}`;
+        : `${score}`) + rejoinLabel;
       if (isActive) {
         return `<td class="score-cell" style="${zeroStyle}${editedStyle}"
                     data-session="${session.id}"
@@ -1836,7 +1925,8 @@ function buildScoreTable(session, isActive) {
       return `<td class="score-cell" style="${zeroStyle}${editedStyle}">${scoreHtml}</td>`;
     }).join('');
 
-    const nameLabel = `${player.name}${isNew ? ' <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>' : hasRejoined ? ' <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#dcfce7;color:#15803d;border-color:#86efac">R</span>' : ''}`;
+    const rejoinNumForName = session.rejoinCount?.[player.id] || 1;
+    const nameLabel = `${player.name}${isNew ? ' <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#e0f2fe;color:#0369a1;border-color:#7dd3fc">N</span>' : hasRejoined ? ` <span class="badge badge-rejoin" style="font-size:10px;padding:1px 5px;background:#dcfce7;color:#15803d;border-color:#86efac">R<sup style="font-size:8px">${rejoinNumForName}</sup></span>` : ''}`;
 
     return `
       <tr class="${isOut ? 'row-out' : isNoDrop ? 'row-nodrop' : ''}">
@@ -1879,12 +1969,17 @@ function showEditRoundModal(sessionId, roundId) {
     const d = session.rules.dropScore      ?? 20;
     const m = session.rules.midDropScore   ?? 40;
     const f = session.rules.fullCountScore ?? 80;
+    // A player's resume/starting score on the round they rejoined can legitimately
+    // exceed the per-round full-count cap (it reflects their cumulative total, not
+    // a single hand) — so that round's score is left uncapped for that player only.
+    const isRejoinRound = (session.rejoinRounds?.[p.id] || []).includes(round.number);
+    const cap = isRejoinRound ? 999999 : f;
     return `
       <div class="form-group">
         <label class="form-label">${p.name}</label>
         <div class="score-input-row">
           <input type="number" class="input round-score-input"
-                 data-player="${p.id}" data-fullcount="${f}" value="${score}"
+                 data-player="${p.id}" data-fullcount="${cap}" value="${score}"
                  placeholder="0" oninput="liveValidateRoundScore(this)">
           <div class="score-quick-btns">
             <button type="button" class="btn-quick" onclick="fillDropScore(this,${d})">D</button>
@@ -1974,7 +2069,12 @@ function startEditScore(cell) {
   const round  = session.rounds.find(r => r.id === roundId);
   const player = session.players.find(p => p.id === playerId);
   if (!round || !player) return;
-  const original = round.scores[playerId];
+  // If this round is showing the player's rejoin resume score (not a real recorded
+  // hand), start editing from that displayed value instead of the empty/old one.
+  const rejoinOccurrence = (session.rejoinRounds?.[playerId] || []).indexOf(round.number);
+  const rejoinStartScores = session.rejoinStartScore?.[playerId] || [];
+  const usingRejoinDisplay = rejoinOccurrence !== -1 && !round.edited?.[playerId] && rejoinStartScores[rejoinOccurrence] !== undefined;
+  const original = usingRejoinDisplay ? rejoinStartScores[rejoinOccurrence] : round.scores[playerId];
 
   showModal(`
     <div class="modal-header">
@@ -2010,8 +2110,12 @@ function confirmEditScore(sessionId, roundId, playerId) {
     return;
   }
   const session   = Store.getSession(sessionId);
+  const round     = session?.rounds.find(r => r.id === roundId);
   const fullCount = session?.rules?.fullCountScore ?? 80;
-  if (val > fullCount) {
+  // Exempt a player's rejoin round from the cap — their resume score there can
+  // legitimately exceed a single hand's max (see showEditRoundModal for the same rule).
+  const isRejoinRound = round && (session.rejoinRounds?.[playerId] || []).includes(round.number);
+  if (!isRejoinRound && val > fullCount) {
     val = fullCount;
     showToast(`Max score is full count (${fullCount})`, 'warning');
   }
@@ -2091,10 +2195,6 @@ function showAddRoundModal(sessionId) {
       <button id="btn-voice-scores" class="btn-mic" onclick="startVoiceScoreEntry('${sessionId}')" title="Tap to start, tap again to stop">🎤</button>
       <button class="btn-icon" onclick="hideModal()">✕</button>
     </div>
-    <div style="display:flex;gap:8px;padding:8px 16px;border-bottom:1px solid var(--border);background:var(--surface)">
-      <button class="btn btn-outline" style="flex:1" onclick="hideModal()">Cancel</button>
-      <button class="btn btn-primary" style="flex:1" onclick="submitRound(null, '${sessionId}')">Save Round</button>
-    </div>
     <!-- Joker card row hidden
     <div style="display:flex;align-items:center;gap:8px;padding:8px 16px;background:#fefce8;border-bottom:1px solid var(--border)">
       <span style="font-size:13px;font-weight:600;white-space:nowrap">🃏 Joker Card:</span>
@@ -2117,6 +2217,10 @@ function showAddRoundModal(sessionId) {
         ${inputs}
         <button type="submit" style="display:none">Submit</button>
       </form>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="hideModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitRound(null, '${sessionId}')">Save Round</button>
     </div>
   `);
 }
@@ -2499,10 +2603,18 @@ function buildNoDropAnnouncement(session) {
   const noDropPlayers = session.players.filter(p =>
     !knockedOut.includes(p.id) && (totals[p.id] ?? 0) >= noDropThreshold
   );
-  if (noDropPlayers.length === 0) return '';
+  const outPlayers = session.players.filter(p => knockedOut.includes(p.id));
 
-  const parts = noDropPlayers.map(p => `${p.name}, ${totals[p.id] ?? 0}`);
-  return `No drop alert. ${parts.join('. ')}.`;
+  const segments = [];
+  if (noDropPlayers.length > 0) {
+    const parts = noDropPlayers.map(p => `${p.name}, ${totals[p.id] ?? 0}`);
+    segments.push(`No drop alert. ${parts.join('. ')}.`);
+  }
+  if (outPlayers.length > 0) {
+    const names = outPlayers.map(p => p.name).join(', ');
+    segments.push(`Out players: ${names}.`);
+  }
+  return segments.join(' ');
 }
 
 /** Builds a "Hat trick" announcement text if the same player just won 3 rounds in a row, else ''. */
@@ -3306,6 +3418,17 @@ function confirmRejoin(sessionId, playerId, currentTotal) {
   session2.rejoinedRound[playerId] = session2.rounds.length;
   session2.rejoinCount = session2.rejoinCount || {};
   session2.rejoinCount[playerId] = (session2.rejoinCount[playerId] || 0) + 1;
+  // Keep every rejoin round (not just the latest) so the score table can label
+  // each one R1, R2, ... in order for players who rejoin more than once.
+  session2.rejoinRounds = session2.rejoinRounds || {};
+  session2.rejoinRounds[playerId] = session2.rejoinRounds[playerId] || [];
+  session2.rejoinRounds[playerId].push(session2.rounds.length);
+  // Remember the resume score itself (not just the round) so the score table can
+  // show it directly in that round's cell, matching the rank-list Total, instead
+  // of whatever real hand score was last recorded there before the rejoin.
+  session2.rejoinStartScore = session2.rejoinStartScore || {};
+  session2.rejoinStartScore[playerId] = session2.rejoinStartScore[playerId] || [];
+  session2.rejoinStartScore[playerId].push(newScore);
 
   // Move rejoining player to just before the current dealer in the array
   const dealerIdx = dealerBeforeRejoin
@@ -3748,12 +3871,27 @@ document.addEventListener('DOMContentLoaded', () => {
   /* Warm up speechSynthesis voices so the first auto-announcement isn't silently dropped */
   window.speechSynthesis.getVoices();
 
-  /* Keep --vvh in sync with the visual viewport so modals (.modal-overlay) resize
-     above an on-screen keyboard instead of being hidden behind it. */
+  /* Keep --vvh/--vv-top in sync with the visual viewport so modals (.modal-overlay)
+     resize AND reposition above an on-screen keyboard. iOS Safari scrolls the
+     visual viewport itself (offsetTop) to bring a focused input above the
+     keyboard — independent of any page scroll — so a fixed element must track
+     that offset too, or it stops covering the real visible area and whatever
+     is behind it (e.g. the game's bottom action bar) peeks out below it. */
   if (window.visualViewport) {
-    const updateVVH = () => document.documentElement.style.setProperty('--vvh', `${window.visualViewport.height}px`);
-    window.visualViewport.addEventListener('resize', updateVVH);
-    updateVVH();
+    const updateViewportVars = () => {
+      const vv = window.visualViewport;
+      document.documentElement.style.setProperty('--vvh', `${vv.height}px`);
+      document.documentElement.style.setProperty('--vv-top', `${vv.offsetTop}px`);
+    };
+    window.visualViewport.addEventListener('resize', updateViewportVars);
+    window.visualViewport.addEventListener('scroll', updateViewportVars);
+    updateViewportVars();
+  }
+
+  // Re-measure the fixed header/user-bar height on rotation/resize too, so
+  // #page-content's reserved top space never drifts out of sync with them.
+  window.addEventListener('resize', () => syncPageContentOffset());
+  if (window.visualViewport) {
   }
 
   /* Back button */

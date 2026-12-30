@@ -24,6 +24,7 @@
   --radius:       12px;
   --radius-sm:    8px;
   --header-h:     56px;
+  --userbar-h:    32px;
   --safe-top:     env(safe-area-inset-top, 0px);
   --safe-bottom:  env(safe-area-inset-bottom, 0px);
 }
@@ -58,9 +59,19 @@ a      { color: inherit; text-decoration: none; }
   margin: 0 auto;
 }
 
+/* Header and user-bar are always position:fixed (not sticky) and tracked against
+   the visual viewport's offset (--vv-top, kept in sync by JS). iOS Safari shifts
+   the visual viewport itself — independent of any page/body scroll — to bring a
+   focused input above the keyboard, which would otherwise make a merely "sticky"
+   bar appear to scroll up out of view even though it never actually moved in the
+   layout viewport. */
 .app-header {
-  position: sticky;
-  top: 0;
+  position: fixed;
+  top: var(--vv-top, 0px);
+  left: 0;
+  right: 0;
+  max-width: 640px;
+  margin: 0 auto;
   z-index: 100;
   height: calc(var(--header-h) + var(--safe-top));
   padding-top: var(--safe-top);
@@ -93,9 +104,15 @@ a      { color: inherit; text-decoration: none; }
   border-bottom: 1px solid var(--border);
   font-size: 12px;
   color: var(--text-muted);
-  flex-shrink: 0;
-  position: sticky;
-  top: calc(var(--header-h) + var(--safe-top));
+  white-space: nowrap;
+  overflow: hidden;
+  height: var(--userbar-h);
+  position: fixed;
+  top: calc(var(--vv-top, 0px) + var(--header-h) + var(--safe-top));
+  left: 0;
+  right: 0;
+  max-width: 640px;
+  margin: 0 auto;
   z-index: 99;
 }
 
@@ -104,7 +121,11 @@ a      { color: inherit; text-decoration: none; }
 #page-content {
   flex: 1;
   padding: 16px;
+  padding-top: calc(var(--header-h) + var(--safe-top) + 16px);
   padding-bottom: calc(80px + var(--safe-bottom));
+}
+body.signed-in #page-content {
+  padding-top: calc(var(--header-h) + var(--safe-top) + var(--userbar-h) + 16px);
 }
 
 /* Game screen — lock viewport, no window scroll */
@@ -117,17 +138,17 @@ body.game-active #app {
   min-height: unset;
   overflow: hidden;
 }
-body.game-active .app-header {
-  position: relative;
-  flex-shrink: 0;
-}
 body.game-active #page-content {
   flex: 1;
   min-height: 0;
   padding: 0;
+  padding-top: calc(var(--header-h) + var(--safe-top));
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+body.game-active.signed-in #page-content {
+  padding-top: calc(var(--header-h) + var(--safe-top) + var(--userbar-h));
 }
 .game-container {
   flex: 1;
@@ -718,11 +739,13 @@ tr.row-nodrop td.sticky {
 /* ---- Modal ---- */
 .modal-overlay {
   position: fixed;
-  top: 0;
+  /* Track the visual viewport's size AND offset (kept in sync by JS) so the
+     overlay stays pinned to the actually-visible screen area above an
+     on-screen keyboard, instead of leaving a gap where page content behind
+     it can peek through once iOS scrolls the visual viewport. */
+  top: var(--vv-top, 0px);
   left: 0;
   right: 0;
-  /* Use the visual viewport height (kept in sync by JS) so the sheet sits above
-     an on-screen keyboard instead of being hidden behind it. */
   height: var(--vvh, 100vh);
   background: rgba(0,0,0,.45);
   z-index: 200;
@@ -739,15 +762,25 @@ tr.row-nodrop td.sticky {
   border-radius: 20px 20px 0 0;
   width: 100%;
   max-width: 640px;
-  max-height: 90vh;
+  /* 90% of the overlay's own (keyboard-aware) height, not 90vh of the full
+     layout viewport — otherwise the modal keeps the keyboard's share of the
+     screen reserved for itself and the footer buttons get pushed out of view. */
+  max-height: 90%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: slideUp .2s ease;
+}
+.modal .modal-body {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  animation: slideUp .2s ease;
+  flex: 1;
+  min-height: 0;
 }
 @media (min-width: 480px) {
   .modal-overlay { align-items: center; padding: 16px; }
-  .modal { border-radius: 20px; max-height: 80vh; }
+  .modal { border-radius: 20px; max-height: 80%; }
 }
 .modal-header {
   display: flex;
