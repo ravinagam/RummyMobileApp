@@ -1514,6 +1514,13 @@ function deleteRegisteredPlayer(id) {
 
 /* _setupSelected tracks players chosen for the new game in selection order */
 let _setupSelected = [];
+let _rankSortMode = 'dealing'; // 'dealing' (default) | 'rank' — how the Player/Rank/Total table orders its rows
+
+function setRankSortMode(sessionId, mode) {
+  if (_rankSortMode === mode) return;
+  _rankSortMode = mode;
+  renderGame([sessionId]);
+}
 
 function renderSetup() {
   setTitle('New Game');
@@ -1537,14 +1544,14 @@ function renderSetup() {
 
   setContent(`
     <div>
+      <div class="form-section">
+        <h2 class="section-title">Select Players <span style="font-size:12px;font-weight:normal;color:var(--text-muted)">(min 2, max 8)</span></h2>
+        <div id="setup-players"></div>
+      </div>
       <div class="form-group" style="background:var(--primary-light);border:1.5px solid var(--primary);border-radius:10px;padding:10px 12px;margin-bottom:14px">
         <label class="form-label" style="color:var(--primary-dark);font-weight:700">💰 Reward Points</label>
         <input type="number" class="input" id="setup-game-amount" value="${currentGameAmount}" min="0"
                style="font-weight:700;font-size:16px">
-      </div>
-      <div class="form-section">
-        <h2 class="section-title">Select Players <span style="font-size:12px;font-weight:normal;color:var(--text-muted)">(min 2, max 7)</span></h2>
-        <div id="setup-players"></div>
       </div>
       <button id="btn-start-game" class="btn btn-primary btn-block" style="margin-bottom:16px" onclick="handleSetupSubmit()">Start Game →</button>
     </div>
@@ -1588,7 +1595,7 @@ function refreshSetupPlayers(allPlayers) {
       </div>
       ${available.map(p => `
         <div class="player-row" onclick="toggleSetupPlayer('${p.id}')"
-             style="cursor:pointer;opacity:${_setupSelected.length >= 7 ? '.4' : '1'}">
+             style="cursor:pointer;opacity:${_setupSelected.length >= 8 ? '.4' : '1'}">
           <span style="flex:1;font-size:15px">${p.name}</span>
           <span style="color:var(--primary);font-size:18px;padding-right:4px">+</span>
         </div>`).join('')}
@@ -1602,11 +1609,40 @@ function toggleSetupPlayer(id) {
   if (idx >= 0) {
     _setupSelected.splice(idx, 1);
   } else {
-    if (_setupSelected.length >= 7) { showToast('Maximum 7 players', 'warning'); return; }
+    if (_setupSelected.length >= 8) { showToast('Maximum 8 players', 'warning'); return; }
+    if (_setupSelected.length === 7) { confirmAddEighthPlayer(id); return; }
     const all = Store.getPlayers();
     const player = all.find(p => p.id === id);
     if (player) _setupSelected.push(player);
   }
+  refreshSetupPlayers();
+}
+
+/* 8 players is more than ideal for a smooth round, so confirm before adding the 8th. */
+function confirmAddEighthPlayer(id) {
+  const player = Store.getPlayers().find(p => p.id === id);
+  showModal(`
+    <div class="modal-header">
+      <h2>Add 8th Player?</h2>
+      <button class="btn-icon" onclick="hideModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="color:var(--text-muted);font-size:14px">
+        You're about to add <strong>${player?.name ?? 'this player'}</strong> as the 8th player.
+        Games with 8 players can take longer to play. Continue?
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" style="flex:1" onclick="hideModal()">No</button>
+      <button class="btn btn-primary" style="flex:1" onclick="handleConfirmAddEighthPlayer('${id}')">Yes</button>
+    </div>
+  `);
+}
+
+function handleConfirmAddEighthPlayer(id) {
+  const player = Store.getPlayers().find(p => p.id === id);
+  if (player && _setupSelected.length < 8) _setupSelected.push(player);
+  hideModal();
   refreshSetupPlayers();
 }
 
@@ -1736,8 +1772,30 @@ function renderGame(params) {
   const targetScore   = activeRules.targetScore || 201;
   const dropScore     = activeRules.dropScore   || 20;
   const noDropThreshold = targetScore - dropScore;
-  // Use original player order, attach totals for display
-  const orderedPlayers = session.players.map(p => ({ ...p, total: totals[p.id] ?? 0 }));
+  // Attach totals + original dealing-order position (kept separate from display order below).
+  const orderedPlayers = session.players.map((p, i) => ({ ...p, total: totals[p.id] ?? 0, originalPos: i + 1 }));
+
+  // Rank by score (lowest total = Rank 1), independent of the players' display/dealing order.
+  // Ties share the same rank (standard competition ranking). OUT players are excluded from ranking.
+  const rankSorted = session.players.filter(p => !knockedOut.includes(p.id)).sort((a, b) => (totals[a.id] ?? 0) - (totals[b.id] ?? 0));
+  const scoreRankMap = {};
+  let lastRank = 0, lastTotal = null;
+  rankSorted.forEach((p, i) => {
+    const t = totals[p.id] ?? 0;
+    if (t !== lastTotal) { lastRank = i + 1; lastTotal = t; }
+    scoreRankMap[p.id] = lastRank;
+  });
+
+  // Display rows sorted by rank (leader on top) only when the user has switched to that mode;
+  // default is dealing order. OUT players (no rank) sink to the bottom when sorted by rank.
+  if (_rankSortMode === 'rank') {
+    orderedPlayers.sort((a, b) => {
+      const rankA = scoreRankMap[a.id] ?? Infinity;
+      const rankB = scoreRankMap[b.id] ?? Infinity;
+      if (rankA !== rankB) return rankA - rankB;
+      return a.originalPos - b.originalPos;
+    });
+  }
 
   // Total reward pool = (players x reward) + (rejoins x reward) — shown on the active game screen only.
   const gameAmount   = activeRules.gameAmount || 0;
@@ -1753,8 +1811,9 @@ function renderGame(params) {
   const rankHtml = `
     ${rewardPoolHtml}
     <div class="rank-list" style="margin-bottom:14px">
-      <div style="display:grid;grid-template-columns:1fr 68px 48px 56px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
-        <span style="text-align:center">Player</span>
+      <div style="display:grid;grid-template-columns:1fr 36px 68px 48px 56px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
+        <span style="text-align:center;cursor:pointer;text-decoration:${_rankSortMode === 'dealing' ? 'underline' : 'none'};text-underline-offset:3px" onclick="setRankSortMode('${session.id}','dealing')" title="Sort by dealing order">Player</span>
+        <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4);cursor:pointer;text-decoration:${_rankSortMode === 'rank' ? 'underline' : 'none'};text-underline-offset:3px" onclick="setRankSortMode('${session.id}','rank')" title="Sort by rank">Rank</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)"></span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Total</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)">Balance</span>
@@ -1795,8 +1854,9 @@ function renderGame(params) {
           ? `<button class="btn btn-sm" style="background:#fef08a;color:#854d0e;border:1.5px solid #eab308;font-size:11px;padding:3px 6px;min-width:48px" onclick="quitPlayer('${session.id}','${p.id}')">Quit</button>`
           : '';
         return `
-          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 68px 48px 56px 58px;align-items:center;gap:0;padding:4px 8px">
-            <span class="rank-name" style="display:flex;align-items:center;gap:6px"><span class="rank-pos">${i + 1}</span>${p.name}${isDealer ? `<span class="badge badge-dealer">Dealer</span>` : ''}</span>
+          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 36px 68px 48px 56px 58px;align-items:center;gap:0;padding:4px 8px">
+            <span class="rank-name" style="display:flex;align-items:center;gap:6px"><span class="rank-pos">${p.originalPos}</span>${p.name}${isDealer ? `<span class="badge badge-dealer">Dealer</span>` : ''}</span>
+            <span style="text-align:center;border-left:1px solid var(--border);font-weight:800;color:${scoreRankMap[p.id] === 1 ? '#15803d' : 'var(--text)'}">${isOut ? '—' : scoreRankMap[p.id]}</span>
             <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${badge}</span>
             <span class="rank-score" style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${p.total}</span>
             <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px;font-size:18px;color:${isOut ? 'var(--text-muted)' : 'var(--primary)'};font-weight:800;font-variant-numeric:tabular-nums">${remaining}</span>
@@ -2598,12 +2658,15 @@ function buildNoDropAnnouncement(session) {
   const dropScore       = activeRules.dropScore   || 20;
   const noDropThreshold = targetScore - dropScore;
   const knockedOut      = session.knockedOut || [];
+  const knockedOutRound = session.knockedOutRound || {};
   const totals          = getPlayerTotals(session);
+  const latestRound     = session.rounds.length;
 
   const noDropPlayers = session.players.filter(p =>
     !knockedOut.includes(p.id) && (totals[p.id] ?? 0) >= noDropThreshold
   );
-  const outPlayers = session.players.filter(p => knockedOut.includes(p.id));
+  // Only announce players knocked out THIS round, not ones already out from earlier rounds.
+  const outPlayers = session.players.filter(p => knockedOut.includes(p.id) && knockedOutRound[p.id] === latestRound);
 
   const segments = [];
   if (noDropPlayers.length > 0) {
