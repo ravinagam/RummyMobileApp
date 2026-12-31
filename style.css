@@ -23,7 +23,7 @@
   --shadow-md:    0 4px 6px rgba(0,0,0,.07), 0 2px 4px rgba(0,0,0,.06);
   --radius:       12px;
   --radius-sm:    8px;
-  --header-h:     56px;
+  --header-h:     42px;
   --userbar-h:    32px;
   --safe-top:     env(safe-area-inset-top, 0px);
   --safe-bottom:  env(safe-area-inset-bottom, 0px);
@@ -93,7 +93,7 @@ a      { color: inherit; text-decoration: none; }
 .app-header h1 {
   flex: 1;
   text-align: center;
-  font-size: 17px;
+  font-size: 15px;
   font-weight: 700;
   color: #fff;
   letter-spacing: -0.3px;
@@ -122,6 +122,8 @@ a      { color: inherit; text-decoration: none; }
 }
 
 #user-bar[hidden] { display: none; }
+
+#user-bar-reward-pool { font-weight: 800; color: var(--text); }
 
 #page-content {
   flex: 1;
@@ -231,8 +233,8 @@ body.game-active.signed-in #page-content {
 }
 
 .btn-icon {
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: 10px;
   display: flex;
   align-items: center;
@@ -634,7 +636,7 @@ tr.row-nodrop td.sticky {
 }
 .score-table th,
 .score-table td {
-  padding: 5px 8px;
+  padding: 3px 8px;
   text-align: center;
   white-space: nowrap;
   border-bottom: 1px solid var(--border);

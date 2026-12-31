@@ -779,6 +779,10 @@ function setContent(html) {
   const pc = document.getElementById('page-content');
   pc.classList.remove('game-mode');
   pc.innerHTML = html;
+  // Reward pool only applies to an active game's screen — clear it by default; renderGame()
+  // fills it back in right after calling setContent() when relevant.
+  const rewardPoolBar = document.getElementById('user-bar-reward-pool');
+  if (rewardPoolBar) rewardPoolBar.textContent = '';
   syncPageContentOffset();
 }
 
@@ -1093,7 +1097,7 @@ function updateUserBar() {
   if (!bar || !nameEl) return;
   if (Auth.email) {
     const name = Auth._user && Auth._user.displayName ? Auth._user.displayName : displayUsername(Auth.email);
-    nameEl.textContent = `Signed in as ${name}`;
+    nameEl.textContent = `👤 ${name}`;
     bar.hidden = false;
     document.body.classList.add('signed-in'); // kept for any CSS fallback; the real spacing is measured below
   } else {
@@ -1134,7 +1138,7 @@ async function showProfileModal() {
 
   showModal(`
     <div class="modal-header">
-      <h2>Profile</h2>
+      <h2>${currentName}</h2>
       <button class="btn-icon" style="color:var(--text-muted)" onclick="hideModal()">✕</button>
     </div>
     <div class="modal-body" style="padding:12px 16px">
@@ -1857,21 +1861,21 @@ function renderGame(params) {
     });
   }
 
-  // Total reward pool = (players x reward) + (rejoins x reward) — shown on the active game screen only.
+  // Total reward pool = (players x reward) + (rejoins x reward) — shown in the user bar,
+  // between the profile button and Sign Out, only while viewing an active game. Applied
+  // after setContent() below (which clears it by default for every other screen).
   const gameAmount   = activeRules.gameAmount || 0;
   const totalRejoins = Object.values(session.rejoinCount || {}).reduce((a, b) => a + b, 0);
   const basePool      = session.players.length * gameAmount;
   const rejoinPool     = totalRejoins * gameAmount;
   const totalPool      = basePool + rejoinPool;
-  const rewardPoolHtml = isActive && gameAmount > 0 ? `
-    <div style="text-align:center;font-size:13px;font-weight:700;color:var(--text);background:var(--primary-light);border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin-bottom:8px">
-      Total Reward Pool: ${basePool}${rejoinPool > 0 ? ` + ${rejoinPool}` : ''} = ${totalPool}
-    </div>` : '';
+  const rewardPoolText = isActive && gameAmount > 0
+    ? `Pool: ${basePool}${rejoinPool > 0 ? ` + ${rejoinPool} = ${totalPool}` : ''}`
+    : '';
 
   const rankHtml = `
-    ${rewardPoolHtml}
     <div class="rank-list" style="margin-bottom:14px">
-      <div style="display:grid;grid-template-columns:1fr 36px 68px 48px 56px 58px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
+      <div style="display:grid;grid-template-columns:1fr 36px 50px 48px 56px 46px;align-items:center;font-size:14px;font-weight:700;color:#fff;background:#4f46e5;padding:4px 8px;border-radius:8px 8px 0 0;gap:0">
         <span style="text-align:center;cursor:pointer;text-decoration:${_rankSortMode === 'dealing' ? 'underline' : 'none'};text-underline-offset:3px" onclick="setRankSortMode('${session.id}','dealing')" title="Sort by dealing order">Player</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4);cursor:pointer;text-decoration:${_rankSortMode === 'rank' ? 'underline' : 'none'};text-underline-offset:3px" onclick="setRankSortMode('${session.id}','rank')" title="Sort by rank">Rank</span>
         <span style="text-align:center;border-left:1px solid rgba(255,255,255,0.4)"></span>
@@ -1909,30 +1913,30 @@ function renderGame(params) {
         }
         const badge = `<span style="display:inline-flex;gap:3px;flex-wrap:wrap;justify-content:flex-end">${badges.join('')}</span>`;
         const actionBtn = isActive && isOut
-          ? `<button class="btn btn-sm" style="background:#16a34a;color:#fff;border:1.5px solid #15803d;font-size:11px;padding:3px 6px;min-width:48px" onclick="rejoinPlayer('${session.id}','${p.id}')">Rejoin</button>`
+          ? `<button class="btn btn-sm" style="background:#16a34a;color:#fff;border:1.5px solid #15803d;font-size:10px;padding:2px 4px;min-width:40px" onclick="rejoinPlayer('${session.id}','${p.id}')">Rejoin</button>`
           : isActive && !isOut
-          ? `<button class="btn btn-sm" style="background:#fef08a;color:#854d0e;border:1.5px solid #eab308;font-size:11px;padding:3px 6px;min-width:48px" onclick="quitPlayer('${session.id}','${p.id}')">Quit</button>`
+          ? `<button class="btn btn-sm" style="background:#fef08a;color:#854d0e;border:1.5px solid #eab308;font-size:10px;padding:2px 4px;min-width:40px" onclick="quitPlayer('${session.id}','${p.id}')">Quit</button>`
           : '';
         return `
-          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 36px 68px 48px 56px 58px;align-items:center;gap:0;padding:4px 8px">
+          <div class="rank-item ${rowClass}" style="display:grid;grid-template-columns:1fr 36px 50px 48px 56px 46px;align-items:center;gap:0;padding:2px 8px">
             <span class="rank-name" style="display:flex;align-items:center;gap:6px"><span class="rank-pos">${p.originalPos}</span>${p.name}${isDealer ? `<span class="badge badge-dealer">Dealer</span>` : ''}</span>
             <span style="text-align:center;border-left:1px solid var(--border);font-weight:800;color:${scoreRankMap[p.id] === 1 ? '#15803d' : 'var(--text)'}">${isOut ? '—' : scoreRankMap[p.id]}</span>
             <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${badge}</span>
             <span class="rank-score" style="text-align:right;border-left:1px solid var(--border);padding-right:4px">${p.total}</span>
-            <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px;font-size:18px;color:${isOut ? 'var(--text-muted)' : 'var(--primary)'};font-weight:800;font-variant-numeric:tabular-nums">${remaining}</span>
-            <span style="text-align:right;border-left:1px solid var(--border);padding-left:4px">${actionBtn}</span>
+            <span style="text-align:right;border-left:1px solid var(--border);padding-right:4px;font-size:14px;font-style:italic;color:${isOut ? 'var(--text-muted)' : 'var(--primary)'};font-weight:800;font-variant-numeric:tabular-nums">${remaining}</span>
+            <span style="text-align:right;border-left:1px solid var(--border);padding-left:2px">${actionBtn}</span>
           </div>`;
       }).join('')}
       ${isActive ? `
-      <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;gap:8px;border-top:1px solid var(--border);margin-top:8px">
-        <button id="btn-read-scores" onclick="readOutScores('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">🔊 Scores</button>
-        <button onclick="repeatLastAnnouncement()" title="Repeat last announcement" style="font-size:14px;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 10px;white-space:nowrap">🔁</button>
-        ${lastDealer ? `<span style="color:var(--text-muted);flex:1;text-align:center;font-size:10px;line-height:1.3">Previous Dealer<br><strong style="color:var(--text);font-size:12px">${lastDealer.name}</strong></span>` : ''}
-        <button onclick="showUpdateDealerModal('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">Update Dealer</button>
-        <button onclick="showAuditLog('${session.id}')" title="Score edit history" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 10px;white-space:nowrap">🔍 Audit</button>
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 10px;gap:6px;border-top:1px solid var(--border);margin-top:8px">
+        <button id="btn-read-scores" onclick="readOutScores('${session.id}')" style="font-size:10px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:4px 8px;white-space:nowrap">🔊 Scores</button>
+        <button onclick="repeatLastAnnouncement()" title="Repeat last announcement" style="font-size:12px;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:4px 8px;white-space:nowrap">🔁</button>
+        ${lastDealer ? `<span style="color:var(--text-muted);flex:1;text-align:center;font-size:9px;line-height:1.2">Previous Dealer<br><strong style="color:var(--text);font-size:10px">${lastDealer.name}</strong></span>` : ''}
+        <button onclick="showUpdateDealerModal('${session.id}')" style="font-size:10px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:4px 8px;white-space:nowrap">Update Dealer</button>
+        <button onclick="showAuditLog('${session.id}')" title="Score edit history" style="font-size:10px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:4px 8px;white-space:nowrap">🔍 Audit</button>
       </div>` : (session.auditLog && session.auditLog.length > 0) ? `
-      <div style="display:flex;justify-content:center;padding:8px 10px;border-top:1px solid var(--border);margin-top:8px">
-        <button onclick="showAuditLog('${session.id}')" style="font-size:12px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:6px 12px;white-space:nowrap">🔍 Audit</button>
+      <div style="display:flex;justify-content:center;padding:4px 10px;border-top:1px solid var(--border);margin-top:8px">
+        <button onclick="showAuditLog('${session.id}')" style="font-size:10px;font-weight:600;color:#fff;background:#6366f1;border:none;border-radius:8px;cursor:pointer;padding:4px 8px;white-space:nowrap">🔍 Audit</button>
       </div>` : ''}
     </div>`;
 
@@ -1979,6 +1983,8 @@ function renderGame(params) {
     </div>
   `);
   if (isActive) document.body.classList.add('game-active');
+  const rewardPoolBar = document.getElementById('user-bar-reward-pool');
+  if (rewardPoolBar) rewardPoolBar.textContent = rewardPoolText;
   syncPageContentOffset(); // re-measure: setContent() ran before game-active was (re)applied above
 }
 
