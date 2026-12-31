@@ -1,5 +1,5 @@
 'use strict';
-const CACHE = 'rummy-v6';
+const CACHE = 'rummy-v7';
 const SHELL = ['/', '/index.html', '/style.css', '/app.js', '/icon.svg', '/icon-192.png', '/icon-512.png', '/icon-maskable-192.png', '/icon-maskable-512.png', '/manifest.json', '/screenshot-home.png', '/screenshot-game.png'];
 
 // Files that must always be fresh — use network-first for these
@@ -31,15 +31,16 @@ self.addEventListener('fetch', e => {
   const pathname = new URL(e.request.url).pathname;
 
   if (APP_SHELL.includes(pathname)) {
-    // Network-first: bypass HTTP cache to always get the latest version
-    e.respondWith(
-      fetch(e.request, { cache: 'no-store' })
-        .then(resp => {
-          if (resp.ok) caches.open(CACHE).then(c => c.put(e.request, resp.clone()));
-          return resp;
-        })
-        .catch(() => caches.match(e.request))
-    );
+    // Network-first: bypass HTTP cache to always get the latest version.
+    // Deliberately no cache-fallback here — html/css/js are mutually version-dependent,
+    // and silently falling back to a stale cached copy of just ONE of them (because that
+    // one request happened to fail on a flaky connection) can leave a device running a
+    // mismatched combination of shell files, which showed up as the app "misbehaving" for
+    // some users. A real network failure should surface as a real (retryable) failure.
+    e.respondWith(fetch(e.request, { cache: 'no-store' }).then(resp => {
+      if (resp.ok) caches.open(CACHE).then(c => c.put(e.request, resp.clone()));
+      return resp;
+    }));
   } else {
     // Cache-first for static assets (icons, manifest, screenshots)
     e.respondWith(

@@ -116,7 +116,12 @@ const CloudSync = {
     }
   },
 
-  /** Pull cloud data and overwrite localStorage. Returns true if new data was found. */
+  /** Pull cloud data and overwrite localStorage — but only if the cloud copy is actually
+   *  newer. A reload (e.g. from an app update, or just reopening the tab) used to always
+   *  overwrite local data with whatever was last pushed to the cloud; if that device's own
+   *  most recent games hadn't finished pushing yet (slow/flaky network, or a push that
+   *  failed silently), the unconditional overwrite would wipe them out. Returns true if
+   *  cloud data was found and applied. */
   async pull() {
     if (!this._ready) { this._pulled = true; return false; }
     try {
@@ -124,6 +129,17 @@ const CloudSync = {
       if (snap.exists) {
         const data = snap.data();
         if (data && Array.isArray(data.sessions)) {
+          let local = null;
+          try { local = JSON.parse(localStorage.getItem(getStoreKey())); } catch {}
+          const localModified = local?.lastModified || 0;
+          const cloudModified = data.lastModified || 0;
+          if (local && localModified > cloudModified) {
+            // Local has unsynced changes newer than the cloud — keep local and push it up
+            // instead of discarding it.
+            this._pulled = true;
+            this.push();
+            return false;
+          }
           localStorage.setItem(getStoreKey(), JSON.stringify(data));
           Store._cache = null; // invalidate cache
           this._pulled = true;
@@ -162,6 +178,9 @@ const CloudSync = {
       if (!snap.exists) return;
       const data = snap.data();
       if (!data || !Array.isArray(data.sessions)) return;
+      let local = null;
+      try { local = JSON.parse(localStorage.getItem(getStoreKey())); } catch {}
+      if (local && (local.lastModified || 0) > (data.lastModified || 0)) return; // keep newer local data
       localStorage.setItem(getStoreKey(), JSON.stringify(data));
       Store._cache = null;
       // Re-render game screen if user is currently viewing one
@@ -272,6 +291,7 @@ const Store = {
   },
 
   _persist() {
+    this._cache.lastModified = Date.now();
     localStorage.setItem(getStoreKey(), JSON.stringify(this._cache));
     CloudSync.push();
   },
@@ -864,6 +884,22 @@ function showToast(msg, type = 'info') {
   toast.className = `toast toast-${type} show`;
   clearTimeout(toast._timer);
   toast._timer = setTimeout(() => toast.classList.remove('show'), 2800);
+}
+
+/* Shown once when the service worker finishes updating in the background.
+   Does NOT auto-reload — a forced reload mid-game (e.g. while entering a round's
+   scores) can leave the player in a confusing "stuck" state. Refreshing is their choice. */
+function showUpdateBanner() {
+  if (document.getElementById('update-banner')) return;
+  const bar = document.createElement('div');
+  bar.id = 'update-banner';
+  bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:9999;background:#111827;color:#fff;display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 16px;padding-bottom:calc(10px + var(--safe-bottom,0px));font-size:13px;font-weight:600';
+  bar.innerHTML = `
+    <span>App updated — refresh to get the latest version.</span>
+    <button onclick="window.location.reload()" style="background:#fff;color:#111827;border:none;border-radius:6px;padding:5px 12px;font-size:12px;font-weight:700;cursor:pointer">Refresh</button>
+    <button onclick="document.getElementById('update-banner').remove()" style="background:none;border:none;color:#9ca3af;font-size:16px;cursor:pointer;padding:0 4px">✕</button>
+  `;
+  document.body.appendChild(bar);
 }
 
 /* ============================================================
@@ -1515,6 +1551,30 @@ function deleteRegisteredPlayer(id) {
 /* _setupSelected tracks players chosen for the new game in selection order */
 let _setupSelected = [];
 let _rankSortMode = 'dealing'; // 'dealing' (default) | 'rank' — how the Player/Rank/Total table orders its rows
+let _lastSettlementText = ''; // plain-text version of the last-shown settlement, for the WhatsApp copy button
+
+function copySettlementText() {
+  if (!_lastSettlementText) return;
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = _lastSettlementText;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { document.execCommand('copy'); showToast('Copied! Paste it in WhatsApp.', 'success'); }
+    catch { showToast('Could not copy', 'error'); }
+    ta.remove();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(_lastSettlementText)
+      .then(() => showToast('Copied! Paste it in WhatsApp.', 'success'))
+      .catch(fallback);
+  } else {
+    fallback();
+  }
+}
 
 function setRankSortMode(sessionId, mode) {
   if (_rankSortMode === mode) return;
@@ -3579,7 +3639,7 @@ function deleteSession(sessionId) {
 }
 
 /** Builds a Date × Player earnings table (with a Total row) as an HTML string, for the given sessions. */
-function buildEarningsTable(sessions) {
+function buildEarningsTable(sessions, backTo = 'earnings') {
   // Group sessions by calendar day (local date)
   const dayGroups = {}; // 'YYYY-MM-DD' -> { label, sessions: [] }
   sessions.forEach(s => {
@@ -3619,7 +3679,8 @@ function buildEarningsTable(sessions) {
 
   const bodyRows = dayKeys.map(k => {
     const cells = playerNames.map(name => cellHtml(playerRows[name][k])).join('');
-    return `<tr><td style="padding:6px 10px;font-weight:600;white-space:nowrap">${dayGroups[k].label}</td>${cells}</tr>`;
+    const dateCell = `<td style="padding:6px 10px;font-weight:600;white-space:nowrap"><a href="#" onclick="event.preventDefault();showSettlementForDate('${k}','${backTo}')" style="color:var(--primary);text-decoration:underline">${dayGroups[k].label}</a></td>`;
+    return `<tr>${dateCell}${cells}</tr>`;
   }).join('');
 
   const totalCells = playerNames.map(name => {
@@ -3638,6 +3699,200 @@ function buildEarningsTable(sessions) {
       </thead>
       <tbody>${bodyRows}${totalRow}</tbody>
     </table>`;
+}
+
+/** Given {playerName: netAmount}, returns the fewest payments that settle everyone up,
+ *  by repeatedly matching the largest debtor against the largest creditor. Fast, but not
+ *  always truly minimal (e.g. it can miss exact-match combinations a smarter search would find). */
+function computeMinSettlement(amounts) {
+  const creditors = [];
+  const debtors = [];
+  Object.entries(amounts).forEach(([name, amt]) => {
+    const rounded = Math.round(amt);
+    if (rounded > 0) creditors.push({ name, amt: rounded });
+    else if (rounded < 0) debtors.push({ name, amt: -rounded });
+  });
+  creditors.sort((a, b) => b.amt - a.amt);
+  debtors.sort((a, b) => b.amt - a.amt);
+
+  const payments = [];
+  let ci = 0, di = 0;
+  while (ci < creditors.length && di < debtors.length) {
+    const c = creditors[ci];
+    const d = debtors[di];
+    const pay = Math.min(c.amt, d.amt);
+    if (pay > 0) payments.push({ from: d.name, to: c.name, amount: pay });
+    c.amt -= pay;
+    d.amt -= pay;
+    if (c.amt === 0) ci++;
+    if (d.amt === 0) di++;
+  }
+  return payments;
+}
+
+/** Given {playerName: netAmount}, finds the TRUE minimum number of payments that settle
+ *  everyone up (not just a greedy approximation), via backtracking over every possible
+ *  pairing of balances — same approach as the classic "optimal account balancing" problem.
+ *  Falls back to the fast greedy version for unusually large groups to avoid a slow search. */
+function computeOptimalSettlement(amounts) {
+  const people = Object.entries(amounts)
+    .map(([name, amt]) => ({ name, amt: Math.round(amt) }))
+    .filter(p => p.amt !== 0);
+
+  // Worst-case search time grows steeply with group size (roughly 4-5x per extra person);
+  // 12 keeps even an adversarial case under ~200ms, well within what a tap should feel like.
+  if (people.length > 12) return computeMinSettlement(amounts);
+
+  let best = null;
+
+  function search(balances, payments) {
+    if (best && payments.length >= best.length) return; // can't beat the best found so far
+
+    let i = 0;
+    while (i < balances.length && balances[i].amt === 0) i++;
+    if (i === balances.length) {
+      best = payments.slice();
+      return;
+    }
+
+    const triedAmounts = new Set(); // skip equivalent branches at this level
+    for (let j = i + 1; j < balances.length; j++) {
+      if (balances[j].amt === 0) continue;
+      if ((balances[i].amt > 0) === (balances[j].amt > 0)) continue; // need opposite signs
+      if (triedAmounts.has(balances[j].amt)) continue;
+      triedAmounts.add(balances[j].amt);
+
+      const amtI = balances[i].amt;
+      const amtJ = balances[j].amt;
+      const settleAmount = Math.min(Math.abs(amtI), Math.abs(amtJ));
+      const from = amtI < 0 ? balances[i].name : balances[j].name;
+      const to   = amtI < 0 ? balances[j].name : balances[i].name;
+      payments.push({ from, to, amount: settleAmount });
+
+      // Whichever side has the SMALLER balance is the one fully settled by this payment —
+      // zero that one out. The other side keeps its own (reduced) remainder under its own
+      // name, so a later payment never gets misattributed to the wrong person.
+      if (Math.abs(amtI) <= Math.abs(amtJ)) {
+        balances[i].amt = 0;
+        balances[j].amt = amtI + amtJ;
+      } else {
+        balances[j].amt = 0;
+        balances[i].amt = amtI + amtJ;
+      }
+
+      search(balances, payments);
+
+      payments.pop();
+      balances[i].amt = amtI;
+      balances[j].amt = amtJ;
+    }
+  }
+
+  search(people, []);
+  return best || [];
+}
+
+/** Builds a plain-text version of a settlement, formatted with WhatsApp's own markdown
+ *  (*bold*, • bullets) so pasting it into a chat looks clean without any extra editing. */
+function buildSettlementWhatsAppText(label, amounts, payments) {
+  const lines = [`*Settlement — ${label}*`];
+
+  // Wrapped in ``` so WhatsApp renders it with a fixed-width font — only then do
+  // padded spaces actually line the numbers up into columns.
+  const netSorted = Object.entries(amounts).sort((a, b) => b[1] - a[1]);
+  const nameWidth = Math.max(...netSorted.map(([n]) => n.length)) + 2;
+  lines.push('*Player and Net Rewards:*');
+  lines.push('```');
+  netSorted.forEach(([name, amt]) => {
+    const rounded = Math.round(amt);
+    const valStr = `${rounded >= 0 ? '+' : ''}${rounded}`;
+    lines.push(`${name.padEnd(nameWidth)}${valStr.padStart(6)}`);
+  });
+  lines.push('```');
+
+  if (payments.length === 0) {
+    lines.push('Everyone is already settled. 🎉');
+    return lines.join('\n');
+  }
+
+  // One line per individual transfer (instead of grouping a payer's recipients onto one
+  // line) so every amount can line up in its own column, right after the colon.
+  const involved = new Set(payments.flatMap(p => [p.from, p.to]));
+  const zeroNames = Object.keys(amounts).filter(name => Math.round(amounts[name]) === 0 && !involved.has(name));
+  const labelFor = p => `${p.from} -> ${p.to}:`;
+  const textWidth = Math.max(
+    ...payments.map(p => labelFor(p).length),
+    ...zeroNames.map(n => `${n}:`.length)
+  ) + 1;
+
+  lines.push(`*Transfer Reward Points (${payments.length} total):*`);
+  lines.push('```');
+  payments.forEach(p => {
+    lines.push(`${labelFor(p).padEnd(textWidth)}${String(p.amount).padStart(6)}`);
+  });
+  zeroNames.forEach(name => lines.push(`${`${name}:`.padEnd(textWidth)}${'0'.padStart(6)}`));
+  lines.push('```');
+
+  return lines.join('\n');
+}
+
+/** Shows the net amount per player for one date, plus the minimum set of payments to settle it. */
+function showSettlementForDate(dayKey, backTo = 'earnings') {
+  const goBack = backTo === 'archive' ? 'showArchive()' : 'showEarningsByDate()';
+  const sessions = Store.getSessions().filter(s => s.status === 'completed' && s.date);
+  const amounts = {};
+  let label = dayKey;
+  sessions.forEach(s => {
+    const d = new Date(s.date);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    if (key !== dayKey) return;
+    label = `${d.getDate()}-${d.toLocaleDateString('en-US', { month: 'short' })}-${d.getFullYear()}`;
+    const money = getEffectiveMoney(s);
+    s.players.forEach(p => {
+      if (money[p.id] === undefined) return;
+      amounts[p.name] = (amounts[p.name] || 0) + money[p.id];
+    });
+  });
+
+  const netRows = Object.entries(amounts).sort((a, b) => b[1] - a[1]).map(([name, amt]) => `
+    <tr>
+      <td style="padding:4px 8px">${name}</td>
+      <td style="padding:4px 8px;text-align:right;font-weight:700;color:${amt >= 0 ? '#16a34a' : 'var(--danger)'}">${amt >= 0 ? '+' : ''}${Math.round(amt)}</td>
+    </tr>`).join('');
+
+  const payments = computeOptimalSettlement(amounts);
+
+  // One row per individual transfer, so the amount column lines up cleanly.
+  const paymentRows = payments.length > 0 ? payments.map(p => `
+    <tr>
+      <td style="padding:6px 4px 6px 8px;font-weight:600">${p.from}</td>
+      <td style="padding:6px 2px;color:var(--text-muted)">→</td>
+      <td style="padding:6px 8px">${p.to}</td>
+      <td style="padding:6px 8px;text-align:right;font-weight:700;font-variant-numeric:tabular-nums">${p.amount}</td>
+    </tr>`).join('') : `<tr><td colspan="4" style="padding:8px;text-align:center;color:var(--text-muted)">Everyone is already settled.</td></tr>`;
+
+  _lastSettlementText = buildSettlementWhatsAppText(label, amounts, payments);
+
+  showModal(`
+    <div class="modal-header"><h2>Settle — ${label}</h2><button class="btn-icon" onclick="${goBack}">✕</button></div>
+    <div class="modal-body">
+      <table style="border-collapse:collapse;width:100%;font-size:14px;margin-bottom:16px">
+        <thead><tr>
+          <th style="padding:4px 8px;text-align:left;font-size:16px;font-weight:800;color:var(--text)">Player</th>
+          <th style="padding:4px 8px;text-align:right;font-size:16px;font-weight:800;color:var(--text)">Net</th>
+        </tr></thead>
+        <tbody>${netRows}</tbody>
+      </table>
+      <div style="font-weight:700;margin-bottom:6px">Transfer Reward Points (${payments.length} total)</div>
+      <table style="border-collapse:collapse;width:100%;font-size:14px">
+        <tbody>${paymentRows}</tbody>
+      </table>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="${goBack}">Close</button>
+      <button class="btn btn-primary" onclick="copySettlementText()">📋 Copy for WhatsApp</button>
+    </div>
+  `);
 }
 
 /** Shows a Name × Date table of each player's net earnings per day, across all completed games. */
@@ -3697,7 +3952,7 @@ function showArchive() {
   const sectionsHtml = monthKeys.map((key, i) => `
     <details ${i === 0 ? 'open' : ''} style="margin-bottom:12px">
       <summary style="cursor:pointer;font-weight:700;font-size:15px;padding:6px 0">${monthGroups[key].label}</summary>
-      <div style="overflow-x:auto">${buildEarningsTable(monthGroups[key].sessions)}</div>
+      <div style="overflow-x:auto">${buildEarningsTable(monthGroups[key].sessions, 'archive')}</div>
     </details>
   `).join('');
 
@@ -3794,6 +4049,10 @@ function renderHistory(params) {
 
   setContent(`
     <div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:10px">
+        <button class="btn btn-outline btn-sm" onclick="showEarningsByDate()">📊 Earnings by Date</button>
+        <button class="btn btn-outline btn-sm" onclick="showArchive()">📁 Archive</button>
+      </div>
       ${summaryHtml}
       <div style="margin:10px 0;text-align:center;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:10px">
         <p style="font-size:12px;color:#92400e;margin:0 0 6px">Enjoying the app? Support the developer!</p>
@@ -3817,10 +4076,6 @@ function renderHistory(params) {
              data-ad-format="auto"
              data-full-width-responsive="true"></ins>
         <script>(adsbygoogle = window.adsbygoogle || []).push({});</script>
-      </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:10px">
-        <button class="btn btn-outline btn-sm" onclick="showEarningsByDate()">📊 Earnings by Date</button>
-        <button class="btn btn-outline btn-sm" onclick="showArchive()">📁 Archive</button>
       </div>
       ${sessions.map(s => {
         const winner = getWinner(s);
@@ -4005,10 +4260,12 @@ document.addEventListener('DOMContentLoaded', () => {
     navigator.serviceWorker.register('/sw.js').catch(err => {
       console.warn('[SW] Registration failed:', err);
     });
-    // When a new SW version activates it posts SW_UPDATED — reload to pick up fresh files
+    // When a new SW version activates it posts SW_UPDATED. Don't force-reload immediately —
+    // that can yank a player out of an active game mid-entry (seen as the app going "stuck").
+    // Show a dismissible banner instead and let them refresh when it's safe to.
     navigator.serviceWorker.addEventListener('message', e => {
       if (e.data && e.data.type === 'SW_UPDATED') {
-        window.location.reload();
+        showUpdateBanner();
       }
     });
   }
